@@ -1,0 +1,13 @@
+{
+  "platform": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.39",
+  "analysis_summary_repeats": [
+    2,
+    3,
+    4,
+    5
+  ],
+  "sha256": {
+    "build-cuda126/libpqcuda.so": "eaa4e06e6014553758de9dc59e0cb3b1edc724fa3da5539f8c0d6a59bd6d8950",
+    "build-cuda126/pqcuda_kyber_1024_op2.profile": "20d9027494407c81e7c8be63fdea74342c24f8e308b230f34fd3fa5c065c56e6"
+  }
+}

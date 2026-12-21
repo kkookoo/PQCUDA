@@ -76,4 +76,6 @@ __device__ void shake256_prf(unsigned char* output,
 	extkey[i] = nonce;
 
 	shake256(output, outlen, extkey, KYBER_SYMBYTES + 1);
+    volatile unsigned char *wipe = extkey;
+    for (size_t j = 0; j < sizeof(extkey); ++j) wipe[j] = 0;
 }

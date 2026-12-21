@@ -35,15 +35,31 @@ __global__ void gen_matrix_n(int COUNT, polyvec* a, unsigned char* seed,
 __global__ void keypair_seed_n(int count, unsigned char *output, unsigned char *input) {
     const int item = blockIdx.x * blockDim.x + threadIdx.x;
     if (item >= count) return;
+    unsigned char domain_seed[KYBER_SYMBYTES + 1];
+    for (int i = 0; i < KYBER_SYMBYTES; ++i)
+        domain_seed[i] = input[item * KYBER_SYMBYTES + i];
+    domain_seed[KYBER_SYMBYTES] = KYBER_K;
     unsigned char expanded[64];
-    sha3_512(expanded, input + item * KYBER_SYMBYTES, KYBER_SYMBYTES);
+    sha3_512(expanded, domain_seed, sizeof(domain_seed));
     for (int i = 0; i < KYBER_SYMBYTES; ++i) {
         output[item * KYBER_SYMBYTES + i] = expanded[i];
         output[(count + item) * KYBER_SYMBYTES + i] = expanded[KYBER_SYMBYTES + i];
     }
+    volatile unsigned char *wipe = expanded;
+    for (int i = 0; i < 64; ++i) wipe[i] = 0;
+    wipe = domain_seed;
+    for (int i = 0; i < KYBER_SYMBYTES + 1; ++i) wipe[i] = 0;
 }
 
 int MP_COUNT = 9;
+
+// Preserve the first immediate launch failure, even if later launches succeed.
+static thread_local cudaError_t pipeline_launch_error = cudaSuccess;
+cudaError_t indcpa_last_launch_error() { return pipeline_launch_error; }
+static void record_launch_error() {
+    const cudaError_t error = cudaGetLastError();
+    if (pipeline_launch_error == cudaSuccess) pipeline_launch_error = error;
+}
 
 int launch_grid_override = 0;
 int launch_block_override = 0;
@@ -236,7 +252,7 @@ int indcpa_get_kernel_max_block_size(int kernel_id) {
                (COUNT + blockSize - 1) / blockSize; \
     tuning_start(KERNEL_ID, stream);
 
-#define TIMING_END(KERNEL_ID) tuning_stop(KERNEL_ID, stream);
+#define TIMING_END(KERNEL_ID) record_launch_error(); tuning_stop(KERNEL_ID, stream);
 
 void HandleError(cudaError_t err, const char* file, int line)
 {
@@ -442,37 +458,20 @@ __global__  void unpack_ciphertext_n(int COUNT, polyvec* b, poly* v, unsigned ch
 *
 * Returns number of sampled 16-bit integers (at most len)
 **************************************************/
-__device__  unsigned int rej_uniform(poly* r, unsigned int len,
-	unsigned char* buf, unsigned int buflen)
+// FIPS 203 SampleNTT: preserve candidate order and append at coefficient offset.
+__device__ unsigned int rej_uniform(poly* r, unsigned int len, unsigned char* buf, unsigned int buflen, unsigned int offset = 0)
 {
-	int X = threadIdx.x + blockIdx.x * blockDim.x;
+    const int item = threadIdx.x + blockIdx.x * blockDim.x;
 
-	unsigned int ctr, pos;
-	uint16_t val;
-
-	//printf("\n UNIFORM G:\n ");
-
-	ctr = pos = 0;
-	while (ctr < len && pos + 2 <= buflen)
-	{
-		val = buf[pos] | ((uint16_t)buf[pos + 1] << 8);
-		pos += 2;
-
-		if (val < 19 * KYBER_Q)
-		{
-			val -= (val >> 12) * KYBER_Q; // Barrett reduction
-			r->coeffs[ctr++].threads[X] = (int16_t)val;
-
-			//printf(" %5d = %5d | ", (ctr - 1), val);
-
-			//if ((((ctr - 1) + 1) % 8) == 0)
-			//{
-				//printf("\n");
-			//}
-
-		}
-	}
-
+    unsigned int ctr = 0;
+    
+	for (unsigned int pos = 0; ctr < len && pos + 3 <= buflen; pos += 3) {
+        const uint16_t d1 = buf[pos] | ((buf[pos + 1] & 15) << 8);
+        const uint16_t d2 = (buf[pos + 1] >> 4) | (uint16_t(buf[pos + 2]) << 4);
+        if (d1 < KYBER_Q) r->coeffs[offset + ctr++].threads[item] = d1;
+        if (ctr < len && d2 < KYBER_Q) r->coeffs[offset + ctr++].threads[item] = d2;
+    }
+    
 	return ctr;
 }
 
@@ -498,7 +497,7 @@ __global__ void gen_matrix_n(int COUNT, polyvec* a,
 	if (X < COUNT)
 	{
 		unsigned int ctr, i, j;
-		unsigned int maxnblocks = (530 + XOF_BLOCKBYTES) / XOF_BLOCKBYTES; /* 530 is expected number of required bytes */
+		unsigned int maxnblocks = 3; // 504 bytes; SHAKE128 rate is divisible by 3.
 
 	   // int buf_bytes = XOF_BLOCKBYTES * maxnblocks + 1;
 
@@ -536,8 +535,8 @@ __global__ void gen_matrix_n(int COUNT, polyvec* a,
 				{
 					kyber_shake128_squeezeblocks(buf, 1, &state);
 
-					ctr += rej_uniform(&(a[i].vec[j]) + (ctr * N_TESTS),
-						KYBER_N - ctr, buf, XOF_BLOCKBYTES);
+					ctr += rej_uniform(&(a[i].vec[j]),
+						KYBER_N - ctr, buf, XOF_BLOCKBYTES, ctr);
 
 					//printf("\n I:%d | J: %d | CTR: %d", i, j, ctr);
 				}
@@ -629,6 +628,7 @@ __global__ void print_polyvec(int COUNT, polyvec* polyvec)
 void indcpa_keypair(int COUNT, poly_set4* ps, unsigned char* pk, unsigned char* sk,
 	unsigned char* rng_buf, cudaStream_t stream)
 {
+    pipeline_launch_error = cudaSuccess;
 	//printf("\nCOUNT: %d \n", COUNT);
 	//printf("DEFAULT BLOCK SIZE: %d \n", blockSize);
 
@@ -736,6 +736,7 @@ void indcpa_enc(int COUNT, poly_set4* ps, unsigned char* c,
 	unsigned char* pk,
 	unsigned char* coins, cudaStream_t stream)
 {
+    pipeline_launch_error = cudaSuccess;
 	polyvec* at = ps->AV; // [KYBER_K]
 
 	polyvec* sp = ps->av;
@@ -848,6 +849,7 @@ void indcpa_dec(int COUNT, poly_set4* ps, unsigned char* m,
 	unsigned char* c,
 	unsigned char* sk, cudaStream_t stream)
 {
+    pipeline_launch_error = cudaSuccess;
 	polyvec* bp = ps->av;
 	polyvec* skpv = ps->bv;
 

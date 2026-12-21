@@ -1,5 +1,8 @@
 #include "pqcuda.h"
 #include "benchmark_policy.h"
+#include "mlkem_support.h"
+using pqcuda_mlkem::SecretBytes;
+using pqcuda_mlkem::SecretArray;
 #include "pqcuda_random.h"
 
 #include "indcpa.h"
@@ -31,12 +34,19 @@ struct KyberGpuContext {
     poly_set4 set{};
     cudaStream_t stream{};
     bool initialized{true};
+    std::array<std::pair<void *, size_t>, 32> allocations{};
+    size_t allocation_count = 0;
+    template<class T> bool allocate(T **pointer, size_t bytes) {
+        if (!initialized || allocation_count == allocations.size() ||
+            cudaMalloc(reinterpret_cast<void **>(pointer), bytes) != cudaSuccess) {
+            initialized = false;
+            return false;
+        }
+        allocations[allocation_count++] = {*pointer, bytes};
+        return true;
+    }
 
     explicit KyberGpuContext(size_t capacity) {
-        auto allocate = [&](auto **pointer, size_t bytes) {
-            if (cudaMalloc(reinterpret_cast<void **>(pointer), bytes) != cudaSuccess)
-                initialized = false;
-        };
         if (cudaStreamCreate(&stream) != cudaSuccess) initialized = false;
         allocate(&set.a, sizeof(poly));
         allocate(&set.b, sizeof(poly));
@@ -54,46 +64,51 @@ struct KyberGpuContext {
         allocate(&set.large_buffer_b, LARGE_BUFFER_SZ * capacity);
     }
 
-    ~KyberGpuContext() {
-        cudaFree(set.a); cudaFree(set.b); cudaFree(set.c); cudaFree(set.d);
-        cudaFree(set.av); cudaFree(set.bv); cudaFree(set.cv);
-        cudaFree(set.dv); cudaFree(set.ev); cudaFree(set.fv);
-        cudaFree(set.AV); cudaFree(set.seed);
-        cudaFree(set.large_buffer_a); cudaFree(set.large_buffer_b);
-        cudaStreamDestroy(stream);
+    bool finish() noexcept {
+        bool ok = true;
+        // Every allocation is owned immediately, including partial/error paths.
+        if (stream && cudaStreamSynchronize(stream) != cudaSuccess) ok = false;
+        for (size_t i = 0; i < allocation_count; ++i) {
+            const auto allocation = allocations[i];
+            if (cudaMemsetAsync(allocation.first, 0, allocation.second, stream) != cudaSuccess)
+                ok = false;
+        }
+        if (cudaStreamSynchronize(stream) != cudaSuccess) ok = false;
+        for (size_t i = 0; i < allocation_count; ++i)
+            if (cudaFree(allocations[i].first) != cudaSuccess) ok = false;
+        allocation_count = 0;
+        if (stream && cudaStreamDestroy(stream) != cudaSuccess) ok = false;
+        stream = nullptr;
+        return ok;
     }
+    ~KyberGpuContext() { if (allocation_count || stream) finish(); }
 
     bool valid() const { return initialized; }
 };
-
-template <typename T>
-bool device_alloc(T **pointer, size_t size) {
-    return cudaMalloc(reinterpret_cast<void **>(pointer), size) == cudaSuccess;
-}
 
 bool valid_batch(size_t batch) {
     return batch > 0 && batch <= N_TESTS;
 }
 
-int cpa_keypair_batch(uint8_t *pk, uint8_t *sk, size_t batch) {
+int cpa_keypair_batch(uint8_t *pk, uint8_t *sk, const uint8_t *d, size_t batch) {
     KyberGpuContext context(batch);
     uint8_t *d_pk = nullptr, *d_sk = nullptr, *d_random = nullptr;
-    std::vector<uint8_t> randomness(batch * 2 * KYBER_SYMBYTES);
-    if (!context.valid() || !pqcuda_random_bytes(randomness.data(), randomness.size()) ||
-        !device_alloc(&d_pk, batch * KYBER_PUBLICKEYBYTES) ||
-        !device_alloc(&d_sk, batch * KYBER_INDCPA_SECRETKEYBYTES) ||
-        !device_alloc(&d_random, randomness.size())) return -1;
-    cudaMemcpyAsync(d_random, randomness.data(), randomness.size(),
-                    cudaMemcpyHostToDevice, context.stream);
+    if (!context.valid() ||
+        !context.allocate(&d_pk, batch * KYBER_PUBLICKEYBYTES) ||
+        !context.allocate(&d_sk, batch * KYBER_INDCPA_SECRETKEYBYTES) ||
+        !context.allocate(&d_random, batch * KYBER_SYMBYTES)) return -1;
+    if (cudaMemcpyAsync(d_random, d, batch * KYBER_SYMBYTES,
+                    cudaMemcpyHostToDevice, context.stream) != cudaSuccess) return -1;
     indcpa_keypair(static_cast<int>(batch), &context.set, d_pk, d_sk, d_random,
                    context.stream);
-    cudaMemcpyAsync(pk, d_pk, batch * KYBER_PUBLICKEYBYTES, cudaMemcpyDeviceToHost,
-                    context.stream);
-    cudaMemcpyAsync(sk, d_sk, batch * KYBER_INDCPA_SECRETKEYBYTES,
-                    cudaMemcpyDeviceToHost, context.stream);
+    if (indcpa_last_launch_error() != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(pk, d_pk, batch * KYBER_PUBLICKEYBYTES, cudaMemcpyDeviceToHost,
+                    context.stream) != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(sk, d_sk, batch * KYBER_INDCPA_SECRETKEYBYTES,
+                    cudaMemcpyDeviceToHost, context.stream) != cudaSuccess) return -1;
     const cudaError_t result = cudaStreamSynchronize(context.stream);
-    cudaFree(d_pk); cudaFree(d_sk); cudaFree(d_random);
-    return result == cudaSuccess ? 0 : -1;
+    const bool erased = context.finish();
+    return result == cudaSuccess && erased ? 0 : -1;
 }
 
 int cpa_encrypt_batch(uint8_t *ct, const uint8_t *message, const uint8_t *pk,
@@ -101,49 +116,51 @@ int cpa_encrypt_batch(uint8_t *ct, const uint8_t *message, const uint8_t *pk,
     KyberGpuContext context(batch);
     uint8_t *d_ct = nullptr, *d_message = nullptr, *d_pk = nullptr,
             *d_coins = nullptr;
-    if (!context.valid() || !device_alloc(&d_ct, batch * KYBER_CIPHERTEXTBYTES) ||
-        !device_alloc(&d_message, batch * KYBER_SYMBYTES) ||
-        !device_alloc(&d_pk, batch * KYBER_PUBLICKEYBYTES) ||
-        !device_alloc(&d_coins, batch * KYBER_SYMBYTES)) return -1;
-    cudaMemcpyAsync(d_message, message, batch * KYBER_SYMBYTES, cudaMemcpyHostToDevice,
-                    context.stream);
-    cudaMemcpyAsync(d_pk, pk, batch * KYBER_PUBLICKEYBYTES, cudaMemcpyHostToDevice,
-                    context.stream);
-    cudaMemcpyAsync(d_coins, coins, batch * KYBER_SYMBYTES, cudaMemcpyHostToDevice,
-                    context.stream);
+    if (!context.valid() || !context.allocate(&d_ct, batch * KYBER_CIPHERTEXTBYTES) ||
+        !context.allocate(&d_message, batch * KYBER_SYMBYTES) ||
+        !context.allocate(&d_pk, batch * KYBER_PUBLICKEYBYTES) ||
+        !context.allocate(&d_coins, batch * KYBER_SYMBYTES)) return -1;
+    if (cudaMemcpyAsync(d_message, message, batch * KYBER_SYMBYTES, cudaMemcpyHostToDevice,
+                    context.stream) != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(d_pk, pk, batch * KYBER_PUBLICKEYBYTES, cudaMemcpyHostToDevice,
+                    context.stream) != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(d_coins, coins, batch * KYBER_SYMBYTES, cudaMemcpyHostToDevice,
+                    context.stream) != cudaSuccess) return -1;
     indcpa_enc(static_cast<int>(batch), &context.set, d_ct, d_message, d_pk,
                d_coins, context.stream);
-    cudaMemcpyAsync(ct, d_ct, batch * KYBER_CIPHERTEXTBYTES, cudaMemcpyDeviceToHost,
-                    context.stream);
+    if (indcpa_last_launch_error() != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(ct, d_ct, batch * KYBER_CIPHERTEXTBYTES, cudaMemcpyDeviceToHost,
+                    context.stream) != cudaSuccess) return -1;
     const cudaError_t result = cudaStreamSynchronize(context.stream);
-    cudaFree(d_ct); cudaFree(d_message); cudaFree(d_pk); cudaFree(d_coins);
-    return result == cudaSuccess ? 0 : -1;
+    const bool erased = context.finish();
+    return result == cudaSuccess && erased ? 0 : -1;
 }
 
 int cpa_decrypt_batch(uint8_t *message, const uint8_t *ct, const uint8_t *sk,
                       size_t batch) {
     KyberGpuContext context(batch);
     uint8_t *d_message = nullptr, *d_ct = nullptr, *d_sk = nullptr;
-    if (!context.valid() || !device_alloc(&d_message, batch * KYBER_SYMBYTES) ||
-        !device_alloc(&d_ct, batch * KYBER_CIPHERTEXTBYTES) ||
-        !device_alloc(&d_sk, batch * KYBER_INDCPA_SECRETKEYBYTES)) return -1;
-    cudaMemcpyAsync(d_ct, ct, batch * KYBER_CIPHERTEXTBYTES, cudaMemcpyHostToDevice,
-                    context.stream);
-    cudaMemcpyAsync(d_sk, sk, batch * KYBER_INDCPA_SECRETKEYBYTES,
-                    cudaMemcpyHostToDevice, context.stream);
+    if (!context.valid() || !context.allocate(&d_message, batch * KYBER_SYMBYTES) ||
+        !context.allocate(&d_ct, batch * KYBER_CIPHERTEXTBYTES) ||
+        !context.allocate(&d_sk, batch * KYBER_INDCPA_SECRETKEYBYTES)) return -1;
+    if (cudaMemcpyAsync(d_ct, ct, batch * KYBER_CIPHERTEXTBYTES, cudaMemcpyHostToDevice,
+                    context.stream) != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(d_sk, sk, batch * KYBER_INDCPA_SECRETKEYBYTES,
+                    cudaMemcpyHostToDevice, context.stream) != cudaSuccess) return -1;
     indcpa_dec(static_cast<int>(batch), &context.set, d_message, d_ct, d_sk,
                context.stream);
-    cudaMemcpyAsync(message, d_message, batch * KYBER_SYMBYTES,
+    if (indcpa_last_launch_error() != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(message, d_message, batch * KYBER_SYMBYTES,
                     cudaMemcpyDeviceToHost,
-                    context.stream);
+                    context.stream) != cudaSuccess) return -1;
     const cudaError_t result = cudaStreamSynchronize(context.stream);
-    cudaFree(d_message); cudaFree(d_ct); cudaFree(d_sk);
-    return result == cudaSuccess ? 0 : -1;
+    const bool erased = context.finish();
+    return result == cudaSuccess && erased ? 0 : -1;
 }
 
 } // namespace
 
-extern "C" int pqcuda_kyber1024_set_launch_config(
+extern "C" int set_launch_config(
     size_t block_count, size_t threads_per_block) {
     if (block_count == 0 || threads_per_block == 0 ||
         threads_per_block > 1024) return -1;
@@ -186,10 +203,10 @@ struct KyberTuningWorkspace {
     uint8_t *d_decrypted{};
     uint8_t *d_coins{};
     uint8_t *d_randomness{};
-    std::vector<uint8_t> message;
-    std::vector<uint8_t> decrypted;
-    std::vector<uint8_t> coins;
-    std::vector<uint8_t> randomness;
+    SecretBytes message;
+    SecretBytes decrypted;
+    SecretBytes coins;
+    SecretBytes randomness;
     bool initialized{};
 
     explicit KyberTuningWorkspace(size_t requested_capacity)
@@ -198,22 +215,22 @@ struct KyberTuningWorkspace {
           message(requested_capacity * KYBER_SYMBYTES),
           decrypted(requested_capacity * KYBER_SYMBYTES),
           coins(requested_capacity * KYBER_SYMBYTES),
-          randomness(requested_capacity * 2 * KYBER_SYMBYTES) {
+          randomness(requested_capacity * KYBER_SYMBYTES) {
         if (!gpu.valid() ||
-            !device_alloc(&d_public_key,
+            !gpu.allocate(&d_public_key,
                           requested_capacity * KYBER_PUBLICKEYBYTES) ||
-            !device_alloc(&d_secret_key,
+            !gpu.allocate(&d_secret_key,
                           requested_capacity *
                               KYBER_INDCPA_SECRETKEYBYTES) ||
-            !device_alloc(&d_ciphertext,
+            !gpu.allocate(&d_ciphertext,
                           requested_capacity * KYBER_CIPHERTEXTBYTES) ||
-            !device_alloc(&d_message,
+            !gpu.allocate(&d_message,
                           requested_capacity * KYBER_SYMBYTES) ||
-            !device_alloc(&d_decrypted,
+            !gpu.allocate(&d_decrypted,
                           requested_capacity * KYBER_SYMBYTES) ||
-            !device_alloc(&d_coins,
+            !gpu.allocate(&d_coins,
                           requested_capacity * KYBER_SYMBYTES) ||
-            !device_alloc(&d_randomness,
+            !gpu.allocate(&d_randomness,
                           requested_capacity * 2 * KYBER_SYMBYTES) ||
             !pqcuda_random_bytes(message.data(), message.size()) ||
             !pqcuda_random_bytes(coins.data(), coins.size()) ||
@@ -233,26 +250,19 @@ struct KyberTuningWorkspace {
         initialized = cudaStreamSynchronize(gpu.stream) == cudaSuccess;
     }
 
-    ~KyberTuningWorkspace() {
-        cudaFree(d_public_key);
-        cudaFree(d_secret_key);
-        cudaFree(d_ciphertext);
-        cudaFree(d_message);
-        cudaFree(d_decrypted);
-        cudaFree(d_coins);
-        cudaFree(d_randomness);
-    }
-
     bool run(int operation_count) {
         if (!initialized || operation_count <= 0 ||
             static_cast<size_t>(operation_count) > capacity)
             return false;
         indcpa_keypair(operation_count, &gpu.set, d_public_key,
                        d_secret_key, d_randomness, gpu.stream);
+        if (indcpa_last_launch_error() != cudaSuccess) return false;
         indcpa_enc(operation_count, &gpu.set, d_ciphertext, d_message,
                    d_public_key, d_coins, gpu.stream);
+        if (indcpa_last_launch_error() != cudaSuccess) return false;
         indcpa_dec(operation_count, &gpu.set, d_decrypted, d_ciphertext,
                    d_secret_key, gpu.stream);
+        if (indcpa_last_launch_error() != cudaSuccess) return false;
         return cudaStreamSynchronize(gpu.stream) == cudaSuccess;
     }
 
@@ -333,12 +343,12 @@ bool benchmark_kyber_launch_config(KyberTuningWorkspace &workspace, int operatio
 
 } // namespace
 
-extern "C" size_t pqcuda_kyber1024_max_batch_size(void) 
+extern "C" size_t kem_max_batch_size(void)
 {
     return N_TESTS;
 }
 
-extern "C" int pqcuda_kyber1024_tune_launch_profile(size_t batch_size) 
+extern "C" int tune_launch_profile(size_t batch_size)
 {
     if (!valid_batch(batch_size)) return -1;
 
@@ -393,7 +403,7 @@ extern "C" int pqcuda_kyber1024_tune_launch_profile(size_t batch_size)
     return 0;
 }
 
-extern "C" void pqcuda_kyber1024_print_tuned_kernel_details(void) 
+extern "C" void print_tuned_kernel_details(void)
 {
     if (!tuning_results_available) 
     {
@@ -447,137 +457,87 @@ extern "C" void pqcuda_kyber1024_print_tuned_kernel_details(void)
     }
 }
 
-extern "C" int pqcuda_kyber1024_export_tuning_csv(const char *path) {
+extern "C" int export_tuning_csv(const char *path) {
     if (!path || !tuning_results_available) return -1;
     FILE *file = std::fopen(path, "w");
     if (!file) return -1;
     std::fprintf(file, "kernel,batch,block,grid,median_total_ms,throughput_ops_s\n");
     for (int kernel = 0; kernel < INDCPA_KERNEL_COUNT; ++kernel) {
         for (const auto &m : last_tuning_measurements[kernel]) {
-            std::fprintf(file, "%s,%d,%d,%d,%.9f,%.6f\n",
-                         indcpa_get_kernel_name(kernel), m.operation_count,
-                         m.block_size, m.grid_size, m.cumulative_latency_ms,
-                         m.throughput);
+            std::fprintf(file, "%s,%d,%d,%d,%.9f,%.6f\n", indcpa_get_kernel_name(kernel), m.operation_count, m.block_size, m.grid_size, m.cumulative_latency_ms, m.throughput);
         }
     }
     const bool failed = std::ferror(file) != 0;
     return std::fclose(file) == 0 && !failed ? 0 : -1;
 }
 
-extern "C" int pqcuda_kyber1024_apply_launch_profile(const size_t *blocks, size_t count) {
+extern "C" int kem_apply_launch_profile(const size_t *blocks, size_t count) {
     if (!blocks || count != INDCPA_KERNEL_COUNT) return -1;
     for (size_t i = 0; i < count; ++i) {
         const int maximum = indcpa_get_kernel_max_block_size(static_cast<int>(i));
-        if (maximum <= 0 || blocks[i] == 0 || blocks[i] > static_cast<size_t>(maximum))
-            return -1;
+        if (maximum <= 0 || blocks[i] == 0 || blocks[i] > static_cast<size_t>(maximum)) return -1;
     }
     indcpa_set_launch_config(0, 0);
     for (size_t i = 0; i < count; ++i)
-        if (indcpa_set_kernel_block_size(static_cast<int>(i), static_cast<int>(blocks[i])) != 0)
-            return -1;
+        if (indcpa_set_kernel_block_size(static_cast<int>(i), static_cast<int>(blocks[i])) != 0) return -1;
     return 0;
 }
 
-extern "C" size_t pqcuda_kyber1024_tuned_kernel_count(void) {
+extern "C" size_t tuned_kernel_count(void) {
     return INDCPA_KERNEL_COUNT;
 }
 
-extern "C" const char *pqcuda_kyber1024_tuned_kernel_name(
-    size_t kernel_index) {
-    return kernel_index < INDCPA_KERNEL_COUNT
-               ? indcpa_get_kernel_name(static_cast<int>(kernel_index))
-               : nullptr;
+extern "C" const char *tuned_kernel_name(size_t kernel_index) {
+    return kernel_index < INDCPA_KERNEL_COUNT ? indcpa_get_kernel_name(static_cast<int>(kernel_index)) : nullptr;
 }
 
-extern "C" size_t pqcuda_kyber1024_tuned_kernel_threads(
-    size_t kernel_index) {
+extern "C" size_t tuned_kernel_threads(size_t kernel_index) {
     if (kernel_index >= INDCPA_KERNEL_COUNT) return 0;
-    const int threads =
-        indcpa_get_kernel_block_size(static_cast<int>(kernel_index));
+    const int threads = indcpa_get_kernel_block_size(static_cast<int>(kernel_index));
     return threads > 0 ? static_cast<size_t>(threads) : 0;
 }
 
-extern "C" int pqcuda_kyber1024_keypair(uint8_t *pk, uint8_t *sk) {
-    return pqcuda_kyber1024_keypair_batch(pk, sk, 1);
-}
-
-extern "C" int pqcuda_kyber1024_encapsulate(uint8_t *ct, uint8_t *ss,
-                                              const uint8_t *pk) {
-    return pqcuda_kyber1024_encapsulate_batch(ct, ss, pk, 1);
-}
-
-extern "C" int pqcuda_kyber1024_decapsulate(uint8_t *ss, const uint8_t *ct,
-                                              const uint8_t *sk) {
-    return pqcuda_kyber1024_decapsulate_batch(ss, ct, sk, 1);
-}
-
-extern "C" int pqcuda_kyber1024_keypair_batch(uint8_t *pk, uint8_t *sk, size_t batch) 
-{
-    if (!pk || !sk || !valid_batch(batch)) return -1;
-    std::vector<uint8_t> cpa_sk(batch * KYBER_INDCPA_SECRETKEYBYTES);
-    std::vector<uint8_t> fallback(batch * KYBER_SYMBYTES);
-    if (!pqcuda_random_bytes(fallback.data(), fallback.size()) ||
-        cpa_keypair_batch(pk, cpa_sk.data(), batch) != 0) return -1;
+static int keypair_internal(uint8_t *pk, uint8_t *sk, const uint8_t *d, const uint8_t *z, size_t batch) {
+    SecretBytes cpa_sk(batch * KYBER_INDCPA_SECRETKEYBYTES);
+    if (cpa_keypair_batch(pk, cpa_sk.data(), d, batch) != 0) return -1;
     for (size_t i = 0; i < batch; ++i) {
-        uint8_t *item_sk = sk + i * KYBER_SECRETKEYBYTES;
-        const uint8_t *item_pk = pk + i * KYBER_PUBLICKEYBYTES;
-        std::memcpy(item_sk, cpa_sk.data() + i * KYBER_INDCPA_SECRETKEYBYTES,
-                    KYBER_INDCPA_SECRETKEYBYTES);
-        std::memcpy(item_sk + KYBER_INDCPA_SECRETKEYBYTES, item_pk,
-                    KYBER_PUBLICKEYBYTES);
-        sha3_256(item_sk + KYBER_SECRETKEYBYTES - 64, item_pk,
-                 KYBER_PUBLICKEYBYTES);
-        std::memcpy(item_sk + KYBER_SECRETKEYBYTES - 32,
-                    fallback.data() + i * KYBER_SYMBYTES, KYBER_SYMBYTES);
+        uint8_t *dk = sk + i * KYBER_SECRETKEYBYTES;
+        const uint8_t *ek = pk + i * KYBER_PUBLICKEYBYTES;
+        std::memcpy(dk, cpa_sk.data() + i * KYBER_INDCPA_SECRETKEYBYTES, KYBER_INDCPA_SECRETKEYBYTES);
+        std::memcpy(dk + KYBER_INDCPA_SECRETKEYBYTES, ek, KYBER_PUBLICKEYBYTES);
+        sha3_256(dk + KYBER_SECRETKEYBYTES - 64, ek, KYBER_PUBLICKEYBYTES);
+        std::memcpy(dk + KYBER_SECRETKEYBYTES - 32, z + i * 32, 32);
     }
     return 0;
 }
 
-extern "C" int pqcuda_kyber1024_encapsulate_batch(
-    uint8_t *ct, uint8_t *ss, const uint8_t *pk, size_t batch) {
-    if (!ct || !ss || !pk || !valid_batch(batch)) return -1;
-    std::vector<uint8_t> messages(batch * KYBER_SYMBYTES);
-    std::vector<uint8_t> coins(batch * KYBER_SYMBYTES);
-    std::vector<uint8_t> prekeys(batch * KYBER_SYMBYTES);
-    std::vector<uint8_t> random(batch * KYBER_SYMBYTES);
-    if (!pqcuda_random_bytes(random.data(), random.size())) return -1;
+static int encaps_internal(uint8_t *ct, uint8_t *ss, const uint8_t *pk, const uint8_t *m, size_t batch) {
+    SecretBytes coins(batch * 32), keys(batch * 32);
+    
     for (size_t i = 0; i < batch; ++i) {
-        std::array<uint8_t, 64> buffer{}, kr{};
-        sha3_256(buffer.data(), random.data() + i * KYBER_SYMBYTES,
-                 KYBER_SYMBYTES);
-        sha3_256(buffer.data() + 32, pk + i * KYBER_PUBLICKEYBYTES,
-                 KYBER_PUBLICKEYBYTES);
-        sha3_512(kr.data(), buffer.data(), buffer.size());
-        std::memcpy(prekeys.data() + i * KYBER_SYMBYTES, kr.data(), KYBER_SYMBYTES);
-        std::memcpy(messages.data() + i * KYBER_SYMBYTES, buffer.data(),
-                    KYBER_SYMBYTES);
-        std::memcpy(coins.data() + i * KYBER_SYMBYTES, kr.data() + 32,
-                    KYBER_SYMBYTES);
+        SecretArray<64> input{}, kr{};
+        std::memcpy(input.data(), m + i * 32, 32);
+        sha3_256(input.data() + 32, pk + i * KYBER_PUBLICKEYBYTES, KYBER_PUBLICKEYBYTES);
+        sha3_512(kr.data(), input.data(), input.size());
+        std::memcpy(keys.data() + i * 32, kr.data(), 32);
+        std::memcpy(coins.data() + i * 32, kr.data() + 32, 32);
     }
-    if (cpa_encrypt_batch(ct, messages.data(), pk, coins.data(), batch) != 0)
-        return -1;
-    for (size_t i = 0; i < batch; ++i) {
-        std::array<uint8_t, 64> kr{};
-        std::memcpy(kr.data(), prekeys.data() + i * KYBER_SYMBYTES,
-                    KYBER_SYMBYTES);
-        std::memcpy(kr.data() + 32, coins.data() + i * KYBER_SYMBYTES,
-                    KYBER_SYMBYTES);
-        sha3_256(kr.data() + 32, ct + i * KYBER_CIPHERTEXTBYTES,
-                 KYBER_CIPHERTEXTBYTES);
-        shake256(ss + i * KYBER_SSBYTES, KYBER_SSBYTES, kr.data(), kr.size());
-    }
+    
+    if (cpa_encrypt_batch(ct, m, pk, coins.data(), batch) != 0) return -1;
+    std::memcpy(ss, keys.data(), keys.size());
+    
     return 0;
 }
 
-extern "C" int pqcuda_kyber1024_decapsulate_batch(
-    uint8_t *ss, const uint8_t *ct, const uint8_t *sk, size_t batch) {
-    if (!ss || !ct || !sk || !valid_batch(batch)) return -1;
-    std::vector<uint8_t> cpa_sk(batch * KYBER_INDCPA_SECRETKEYBYTES);
-    std::vector<uint8_t> public_keys(batch * KYBER_PUBLICKEYBYTES);
-    std::vector<uint8_t> messages(batch * KYBER_SYMBYTES);
-    std::vector<uint8_t> coins(batch * KYBER_SYMBYTES);
-    std::vector<uint8_t> prekeys(batch * KYBER_SYMBYTES);
-    std::vector<uint8_t> comparisons(batch * KYBER_CIPHERTEXTBYTES);
+static int decaps_internal(uint8_t *ss, const uint8_t *ct,
+                           const uint8_t *sk, size_t batch) {
+    SecretBytes cpa_sk(batch * KYBER_INDCPA_SECRETKEYBYTES);
+    SecretBytes public_keys(batch * KYBER_PUBLICKEYBYTES);
+    SecretBytes messages(batch * KYBER_SYMBYTES);
+    SecretBytes coins(batch * KYBER_SYMBYTES);
+    SecretBytes prekeys(batch * KYBER_SYMBYTES);
+    SecretBytes comparisons(batch * KYBER_CIPHERTEXTBYTES);
+
     for (size_t i = 0; i < batch; ++i) {
         const uint8_t *item_sk = sk + i * KYBER_SECRETKEYBYTES;
         std::memcpy(cpa_sk.data() + i * KYBER_INDCPA_SECRETKEYBYTES, item_sk,
@@ -585,40 +545,100 @@ extern "C" int pqcuda_kyber1024_decapsulate_batch(
         std::memcpy(public_keys.data() + i * KYBER_PUBLICKEYBYTES,
                     item_sk + KYBER_INDCPA_SECRETKEYBYTES, KYBER_PUBLICKEYBYTES);
     }
+
     if (cpa_decrypt_batch(messages.data(), ct, cpa_sk.data(), batch) != 0)
         return -1;
+
     for (size_t i = 0; i < batch; ++i) {
-        std::array<uint8_t, 64> buffer{}, kr{};
+        SecretArray<2 * KYBER_SYMBYTES> buffer{}, kr{};
         std::memcpy(buffer.data(), messages.data() + i * KYBER_SYMBYTES,
                     KYBER_SYMBYTES);
-        std::memcpy(buffer.data() + 32,
-                    sk + i * KYBER_SECRETKEYBYTES + KYBER_SECRETKEYBYTES - 64,
+        std::memcpy(buffer.data() + KYBER_SYMBYTES,
+                    sk + i * KYBER_SECRETKEYBYTES + KYBER_SECRETKEYBYTES - 2 * KYBER_SYMBYTES,
                     KYBER_SYMBYTES);
         sha3_512(kr.data(), buffer.data(), buffer.size());
         std::memcpy(prekeys.data() + i * KYBER_SYMBYTES, kr.data(), KYBER_SYMBYTES);
-        std::memcpy(coins.data() + i * KYBER_SYMBYTES, kr.data() + 32,
+        std::memcpy(coins.data() + i * KYBER_SYMBYTES, kr.data() + KYBER_SYMBYTES,
                     KYBER_SYMBYTES);
     }
+
     if (cpa_encrypt_batch(comparisons.data(), messages.data(),
                           public_keys.data(), coins.data(), batch) != 0) return -1;
+
     for (size_t i = 0; i < batch; ++i) {
-        std::array<uint8_t, 64> kr{};
-        std::memcpy(kr.data(), prekeys.data() + i * KYBER_SYMBYTES,
-                    KYBER_SYMBYTES);
-        std::memcpy(kr.data() + 32, coins.data() + i * KYBER_SYMBYTES,
-                    KYBER_SYMBYTES);
-        uint8_t different = 0;
-        for (size_t j = 0; j < KYBER_CIPHERTEXTBYTES; ++j)
-            different |= comparisons[i * KYBER_CIPHERTEXTBYTES + j] ^
-                         ct[i * KYBER_CIPHERTEXTBYTES + j];
-        different = static_cast<uint8_t>(
-            (static_cast<uint16_t>(different) + 255) >> 8);
-        sha3_256(kr.data() + 32, ct + i * KYBER_CIPHERTEXTBYTES,
-                 KYBER_CIPHERTEXTBYTES);
-        conditional_move(kr.data(),
-                         sk + i * KYBER_SECRETKEYBYTES + KYBER_SECRETKEYBYTES - 32,
+        const uint8_t *item_sk = sk + i * KYBER_SECRETKEYBYTES;
+        const uint8_t *item_ct = ct + i * KYBER_CIPHERTEXTBYTES;
+        SecretArray<KYBER_SYMBYTES> fallback{};
+
+        pqcuda_mlkem::rejection_key(fallback.data(), item_sk, item_ct);
+        const uint8_t different = pqcuda_mlkem::different(
+            comparisons.data() + i * KYBER_CIPHERTEXTBYTES, item_ct,
+            KYBER_CIPHERTEXTBYTES);
+        conditional_move(prekeys.data() + i * KYBER_SYMBYTES, fallback.data(),
                          KYBER_SYMBYTES, different);
-        shake256(ss + i * KYBER_SSBYTES, KYBER_SSBYTES, kr.data(), kr.size());
     }
+    std::memcpy(ss, prekeys.data(), prekeys.size());
     return 0;
 }
+
+static bool exact_size(size_t size, size_t item_size, size_t batch) {
+    return valid_batch(batch) && size == item_size * batch;
+}
+
+extern "C" int kem_keypair_batch(uint8_t *pk, size_t pk_len, uint8_t *sk, size_t sk_len, size_t batch) {
+    if (!pk || !sk || !exact_size(pk_len, 1568, batch) || !exact_size(sk_len, 3168, batch)) return ERROR_INPUT;
+    try {
+        SecretBytes d(batch * 32), z(batch * 32);
+        if (!pqcuda_random_bytes(d.data(), d.size()) || !pqcuda_random_bytes(z.data(), z.size())) return ERROR_RANDOM;
+        return keypair_internal(pk, sk, d.data(), z.data(), batch);
+    } catch (...) { return ERROR_RUNTIME; }
+}
+
+extern "C" int encapsulate_batch(uint8_t *ct, size_t ct_len, uint8_t *ss, size_t ss_len, const uint8_t *pk, size_t pk_len, size_t batch) {
+    if (!ct || !ss || !pk || !exact_size(ct_len, 1568, batch) || !exact_size(ss_len, 32, batch) || !exact_size(pk_len, 1568, batch))
+        return ERROR_INPUT;
+    unsigned invalid = 0;
+    for (size_t i = 0; i < batch; ++i)
+        invalid |= !pqcuda_mlkem::valid_ek(pk + i * 1568);
+    if (invalid) return ERROR_INPUT;
+    try {
+        SecretBytes m(batch * 32);
+        if (!pqcuda_random_bytes(m.data(), m.size())) return ERROR_RANDOM;
+        return encaps_internal(ct, ss, pk, m.data(), batch);
+    } catch (...) { return ERROR_RUNTIME; }
+}
+
+extern "C" int decapsulate_batch(uint8_t *ss, size_t ss_len, const uint8_t *ct, size_t ct_len, const uint8_t *sk, size_t sk_len, size_t batch) {
+    if (!ss || !ct || !sk || !exact_size(ss_len, 32, batch) || !exact_size(ct_len, 1568, batch) || !exact_size(sk_len, 3168, batch))
+        return ERROR_INPUT;
+    unsigned invalid = 0;
+    for (size_t i = 0; i < batch; ++i)
+        invalid |= !pqcuda_mlkem::valid_dk(sk + i * 3168);
+    if (invalid) return ERROR_INPUT;
+    try { return decaps_internal(ss, ct, sk, batch); }
+    catch (...) { return ERROR_RUNTIME; }
+}
+
+extern "C" int kem_keypair(uint8_t *pk, size_t pk_len, uint8_t *sk, size_t sk_len) {
+    return kem_keypair_batch(pk, pk_len, sk, sk_len, 1);
+}
+extern "C" int encapsulate(uint8_t *ct, size_t ct_len, uint8_t *ss, size_t ss_len, const uint8_t *pk, size_t pk_len) {
+    return encapsulate_batch(ct, ct_len, ss, ss_len, pk, pk_len, 1);
+}
+extern "C" int decapsulate(uint8_t *ss, size_t ss_len, const uint8_t *ct, size_t ct_len, const uint8_t *sk, size_t sk_len) {
+    return decapsulate_batch(ss, ss_len, ct, ct_len, sk, sk_len, 1);
+}
+
+#ifdef PQCUDA_MLKEM_TESTING
+// Only linked into the test executable. Not part of the installed API.
+extern "C" int test_keygen(uint8_t *pk, uint8_t *sk,
+    const uint8_t *d, const uint8_t *z, size_t batch) {
+    if (!valid_batch(batch)) return ERROR_INPUT;
+    return keypair_internal(pk, sk, d, z, batch);
+}
+extern "C" int test_encaps(uint8_t *ct, uint8_t *ss,
+    const uint8_t *pk, const uint8_t *m, size_t batch) {
+    if (!valid_batch(batch)) return ERROR_INPUT;
+    return encaps_internal(ct, ss, pk, m, batch);
+}
+#endif

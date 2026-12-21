@@ -60,9 +60,9 @@ int bench_cudilithium(size_t batch_size, size_t exec_threshold, size_t n_streams
     size_t byte_size_per_sign = ALIGN_TO_256_BYTES(CRYPTO_BYTES) +                                           // sig
                                 ALIGN_TO_256_BYTES(CRYPTO_SECRETKEYBYTES) +                                  // sk
                                 ALIGN_TO_256_BYTES(SEEDBYTES) +                                              // d_rho
-                                ALIGN_TO_256_BYTES(SEEDBYTES + MLEN) +
+                                ALIGN_TO_256_BYTES(TRBYTES + 2 + MLEN) +
                                 // d_tr || d_m
-                                ALIGN_TO_256_BYTES(SEEDBYTES + CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
+                                ALIGN_TO_256_BYTES(SEEDBYTES + RNDBYTES + CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
                                 // d_key || d_mu || d_w1_packed
                                 ALIGN_TO_256_BYTES(
                                         CRHBYTES);                                                // d_rhoprime
@@ -113,10 +113,10 @@ int bench_cudilithium(size_t batch_size, size_t exec_threshold, size_t n_streams
     size_t byte_size_per_verify = ALIGN_TO_256_BYTES(CRYPTO_BYTES) +                               // sig
                                   ALIGN_TO_256_BYTES(CRYPTO_PUBLICKEYBYTES) +
                                   // pk (rho || t1(packed))
-                                  ALIGN_TO_256_BYTES(SEEDBYTES + MLEN) +                           // muprime || m
+                                  ALIGN_TO_256_BYTES(TRBYTES + 2 + MLEN) +                           // muprime || m
                                   ALIGN_TO_256_BYTES(CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
                                   // mu || w1_prime_packed
-                                  ALIGN_TO_256_BYTES(SEEDBYTES);                                   // c_tilde
+                                  ALIGN_TO_256_BYTES(CTILDEBYTES);                                   // c_tilde
 
     size_t mem_size_per_verify = byte_size_per_verify +                                     // align to 256 bytes
                                  DILITHIUM_K * DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +// mat
@@ -138,18 +138,18 @@ int bench_cudilithium(size_t batch_size, size_t exec_threshold, size_t n_streams
 
     for (size_t test_idx = 0; test_idx < 10; test_idx++) {
         timer_keypair_batch.start();
-        crypto_sign_keypair(h_pk, h_sk, d_keypair_mem_pool, d_keypair_mem_pool_pitch, batch_size);
+        if (crypto_sign_keypair(h_pk, h_sk, d_keypair_mem_pool, d_keypair_mem_pool_pitch, batch_size)) return -1;
         cudaDeviceSynchronize();
         timer_keypair_batch.stop();
 
         timer_sign_batch.start();
-        crypto_sign_signature(
+        if (crypto_sign_signature(
                 h_sm, CRYPTO_BYTES, &smlen,
                 h_m, MLEN, MLEN,
                 h_sk,
                 d_sign_mem_pool, d_sign_mem_pool_pitch,
                 d_temp_mem_pool, d_temp_mem_pool_pitch,
-                lut, exec_threshold, batch_size);
+                lut, exec_threshold, batch_size)) return -1;
         cudaDeviceSynchronize();
         timer_sign_batch.stop();
 
@@ -213,8 +213,9 @@ int bench_cudilithium(size_t batch_size, size_t exec_threshold, size_t n_streams
             lut_i.d_exec_lut = lut.d_exec_lut + i * stream_exec_threshold;
             lut_i.d_done_lut = lut.d_done_lut + i * stream_exec_threshold;
             lut_i.d_copy_lut = lut.d_copy_lut + i * stream_exec_threshold;
+            size_t stream_siglen = 0;
             crypto_sign_signature(
-                    h_sm + i * sign_stream_batch_size * CRYPTO_BYTES, CRYPTO_BYTES, &smlen,
+                    h_sm + i * sign_stream_batch_size * CRYPTO_BYTES, CRYPTO_BYTES, &stream_siglen,
                     h_m + i * sign_stream_batch_size * MLEN, MLEN, MLEN,
                     h_sk + i * sign_stream_batch_size * CRYPTO_SECRETKEYBYTES,
                     d_sign_mem_pool + i * sign_stream_batch_size * d_sign_mem_pool_pitch, d_sign_mem_pool_pitch,
@@ -266,6 +267,8 @@ int bench_cudilithium(size_t batch_size, size_t exec_threshold, size_t n_streams
     cudaFree(d_verify_mem_pool);
 
     cudaFreeHost(h_pk);
+    volatile uint8_t *wipe = h_sk;
+    for (size_t j = 0; j < batch_size * CRYPTO_SECRETKEYBYTES; ++j) wipe[j] = 0;
     cudaFreeHost(h_sk);
     cudaFreeHost(h_m);
     cudaFreeHost(h_sm);
@@ -288,7 +291,7 @@ int main() {
                 //                auto fmt = boost::format("%10d%10d") % exec_threshold % batch_size;
                 //                auto fmt = boost::format("%10d") % n_streams;
                 //                std::cout << fmt;
-                bench_cudilithium(batch_size, exec_threshold, n_streams);
+                if (bench_cudilithium(batch_size, exec_threshold, n_streams)) return 1;
             }
         }
     }

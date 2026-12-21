@@ -1,0 +1,1448 @@
+PQCUDA: 기존 CUDA Kyber1024 -> ML-KEM-1024 전환 상세 정리
+작성일: 2026-11-13
+저장 위치: PQCUDA 프로젝트 루트
+문서 목적: 나중에 소스와 함께 읽으며 변경 전/후를 다시 검토하기 위한 기록
+문자 인코딩: UTF-8
+
+======================================================================
+0. 이 문서의 기준과 읽는 방법
+======================================================================
+
+이 문서는 이번 대화에서 수행한 PQCUDA 통합 구현의 전환을 정리한다.
+단순히 Kyber라는 표시를 ML-KEM으로 바꾼 것이 아니라, 실제 KEM 계산과
+행렬 샘플링, API 입력 검사, 단일/배치 호출 경로를 변경한 작업이다.
+
+“이전”은 이 체크아웃에서 사용하던 기존 구현을 뜻한다. 모든 이전 코드를
+Kyber 3라운드 참조 구현과 동일하다고 가정하지 않는다. 특히 SampleNTT는
+더 오래된 16비트 후보 방식이었다. 프로젝트의 기존 round2 KAT 기록도 있다.
+
+이 문서의 이전 코드 원문은 Git HEAD에서 발췌한다.
+기준 커밋: 37b1a6c1d2a02733de93c5a660e60eb4cc734e64
+전환 전에 있던 미커밋 변경 사항의 공백/배치 등은 HEAD와 다를 수 있다.
+이번 문서 작성 시 알고리즘 소스는 변경하지 않았으며, 현재 코드와 이전
+Git 코드, 기존 전환 보고서 및 당시 테스트 로그를 확인해 기록했다.
+
+문서의 줄 번호는 작성 시점 기준이다. 이후 편집으로 이동할 수 있으므로
+파일 경로와 함수 이름을 함께 사용해 찾는 것이 정확하다.
+뒤의 부록에는 주요 함수의 이전/현재 코드 원문도 넣었다.
+
+표기:
+  || 또는 ‖ : 바이트 문자열 연결
+  H(x)       : SHA3-256(x), 출력 32바이트
+  G(x)       : SHA3-512(x), 출력 64바이트
+  J(x)       : SHAKE256(x, 출력 길이 32바이트)
+  ek / pk    : 캡슐화 키 / 기존 코드의 공개키 변수명
+  dk / sk    : 디캡슐화 키 / 기존 코드의 비밀키 변수명
+  c / ct     : 암호문
+  K / ss     : 공유 비밀
+  d          : 키 생성용 난수 32바이트
+  z          : 암묵적 거부용 난수 32바이트
+  m          : 캡슐화용 난수 32바이트
+  r / coins  : CPA 암호화에 사용하는 난수 32바이트
+  rho(ρ)     : 공개 행렬 생성 시드 32바이트
+  sigma(σ)   : 키 생성 노이즈 시드 32바이트
+  batch      : 처리할 요청 개수
+
+======================================================================
+1. 전체 변경 요약
+======================================================================
+
+항목                       이전                         현재
+-------------------------  ---------------------------  ------------------------------
+키 생성 시드 확장           G(d)                         G(d || 0x04)
+SampleNTT 후보 추출         2바이트 -> 16비트 후보 1개    3바이트 -> 12비트 후보 2개
+SampleNTT 후보 채택         val < 19*q 후 reduction      후보 < q(3329)일 때 그대로 채택
+캡슐화 메시지               H(생성한 난수)               생성한 난수 m 자체
+정상 공유 비밀              J(prekey || H(c))            G(m || H(ek))의 앞 32바이트
+거부 시 공유 비밀           J(z || H(c))                 J(z || c)
+행렬 A의 인덱스 입력        rho || 열 || 행              동일하게 유지
+디캡슐화 키 구조            dk_PKE || ek || H(ek) || z    구조 유지, 생성 경로 정리
+외부 암호 API 이름          pqcuda_kyber1024_*           pqcuda_mlkem1024_*
+포인터별 실제 길이 인자     없음                         추가
+캡슐화 키 계수 범위 검사    없음                         모든 배치 항목 검사
+디캡슐화 키 저장 해시 검사  없음                         모든 배치 항목 검사
+민감한 임시값 삭제          명시적 삭제가 부족           소유 버퍼 삭제·RAII 추가
+단일 요청 처리              배치 API에 1을 전달          구조 유지, 새 길이 인자 연결
+공유 비밀 출력 길이         32바이트                     32바이트 유지
+
+주의: 공유 비밀이 이전에도 32바이트였다는 사실과 ML-KEM 표준 계산을
+사용한다는 사실은 다르다. 이번에는 출력 길이보다 “어떤 입력을 해시해
+그 32바이트를 만드는가”가 바뀌었다.
+
+======================================================================
+2. CMake가 실제로 사용하는 파일
+======================================================================
+
+확인 파일: PQHybrid/CMakeLists.txt
+
+실행 경로:
+  CLI 또는 외부 C API
+    -> PQHybrid/src/kyber_wrapper.cu
+    -> indcpa_keypair / indcpa_enc / indcpa_dec
+    -> CUDA 다항식·NTT·패킹·샘플링 커널
+
+주요 타깃:
+  pqcuda         : 공유 라이브러리
+  pqcuda_static  : 정적 라이브러리
+  pqcuda_test    : 공유 라이브러리 기반 CLI
+  pqcuda_test_static : 정적 라이브러리 기반 CLI
+  kyber_gpu      : 기존 이름을 유지한 내부 GPU 정적 타깃
+
+kyber_gpu가 사용하는 알고리즘 소스:
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/cbd.cu
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/ntt.cu
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/poly.cu
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/polyvec.cu
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/reduce.cu
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/symmetric-fips202.cu
+
+실제로 사용하는 해시 구현:
+  CPU: common/fips202_cpu/fips202.c
+  GPU: common/fips202_cuda/thread/fips202.cu
+
+주의할 파일:
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/fips202.h
+    -> 공통 GPU 해시 헤더를 전달하는 파일이다.
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/fips202.cu
+    -> 같은 이름의 과거 소스가 있지만 통합 CMake 타깃은 이 파일을 빌드하지 않는다.
+
+따라서 과거 Windows 복사본에서 fips202.cu를 수정했다고 해서 현재 통합
+라이브러리에도 반영되는 것은 아니다. CMake 링크 대상을 기준으로 확인했다.
+내부 폴더명과 kyber_gpu 타깃 이름에 Kyber가 남아 있어도 현재 통합 경로의
+KEM 알고리즘은 ML-KEM-1024이다.
+
+======================================================================
+3. 키 생성 변경: G(d) -> G(d || 0x04)
+======================================================================
+
+위치:
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+  keypair_seed_n(), 현재 약 35행
+
+[이전]
+  unsigned char expanded[64];
+  sha3_512(expanded, input + item * KYBER_SYMBYTES, KYBER_SYMBYTES);
+
+이전에는 항목별 난수 d 32바이트만 SHA3-512에 넣었다.
+
+[현재]
+  unsigned char domain_seed[KYBER_SYMBYTES + 1];
+  for (int i = 0; i < KYBER_SYMBYTES; ++i)
+      domain_seed[i] = input[item * KYBER_SYMBYTES + i];
+  domain_seed[KYBER_SYMBYTES] = KYBER_K;
+
+  unsigned char expanded[64];
+  sha3_512(expanded, domain_seed, sizeof(domain_seed));
+
+해석:
+  KYBER_SYMBYTES = 32
+  KYBER_K = 4
+  domain_seed = d 32바이트 || 0x04 1바이트
+  expanded = SHA3-512(domain_seed)의 64바이트 출력
+
+여기서 0x04는 문자열 "04" 또는 문자 '4'가 아니다.
+값이 4인 단일 바이트이며 파라미터 k를 나타낸다.
+이 프로젝트는 이번 작업에서 ML-KEM-1024만 전환했다.
+KYBER_K를 썼다고 해서 512/768 전체 구현도 지원하게 된 것은 아니다.
+
+3-1. d는 코드에서 어디에 있는가?
+
+  input + item * KYBER_SYMBYTES
+
+이 주소가 현재 배치 항목의 d를 가리킨다.
+“d”라는 이름의 GPU 지역변수가 따로 있는 것은 아니다.
+
+  input[0 .. 31]   = 항목 0의 d
+  input[32 .. 63]  = 항목 1의 d
+  input[64 .. 95]  = 항목 2의 d
+
+운영 API가 CPU에서 d를 생성하고 cpa_keypair_batch()가 GPU의 d_random에
+복사한 뒤 keypair_seed_n()으로 전달한다.
+
+3-2. expanded와 배치별 rho/sigma 저장
+
+  output[item * 32 + i] = expanded[i];
+  output[(count + item) * 32 + i] = expanded[32 + i];
+
+count=3이면 seed 출력 배치는 다음과 같다.
+  [rho_0][rho_1][rho_2][sigma_0][sigma_1][sigma_2]
+각 칸은 32바이트다.
+
+indcpa_keypair()에서는
+  publicseed = ps->seed;
+  noiseseed  = ps->seed + COUNT * KYBER_SYMBYTES;
+로 두 영역을 구분한다.
+
+33바이트 입력은 domain_seed, 64바이트 출력은 expanded라는 별도 지역 배열이다.
+공유 입력/출력 버퍼를 제자리 확장하지 않으므로 항목 간 겹침을 피한다.
+현재 체크아웃에는 전환 전부터 입력과 출력을 분리한 keypair_seed_n()이
+있었다. 이를 새로 발명한 변경으로 보지 않고, 분리 구조를 유지하면서
+33바이트 도메인 입력과 삭제 처리를 추가한 것으로 이해하면 된다.
+
+3-3. indcpa.cu 48~51행의 의미
+
+  volatile unsigned char *wipe = expanded;
+  for (int i = 0; i < 64; ++i) wipe[i] = 0;
+  wipe = domain_seed;
+  for (int i = 0; i < KYBER_SYMBYTES + 1; ++i) wipe[i] = 0;
+
+rho/sigma를 output에 복사한 뒤 임시 배열만 0으로 덮는 코드다.
+volatile 쓰기를 사용해 컴파일러가 불필요한 쓰기로 없애지 않도록 한다.
+이미 복사된 output의 rho/sigma는 그대로 유지된다.
+모든 레지스터/캐시 복제본까지 삭제를 증명한다는 뜻은 아니다.
+
+======================================================================
+4. 키 생성 난수와 디캡슐화 키 구성
+======================================================================
+
+위치:
+  PQHybrid/src/kyber_wrapper.cu
+  keypair_internal(), 약 501행
+  pqcuda_mlkem1024_keypair_batch(), 약 573행
+  cpa_keypair_batch(), 약 93행
+
+[이전]
+  공개 keypair_batch()에서 fallback(z)를 생성하고,
+  cpa_keypair_batch() 안에서 별도로 randomness를 생성했다.
+  CPA 쪽 randomness 할당은 batch * 2 * 32바이트였지만 실제 시드 입력은
+  항목별 32바이트를 사용했다.
+
+[현재]
+  운영 공개 API가 d와 z를 명시적으로 분리하여 생성한다.
+
+  SecretBytes d(batch * 32), z(batch * 32);
+  if (!pqcuda_random_bytes(d.data(), d.size()) ||
+      !pqcuda_random_bytes(z.data(), z.size()))
+      return PQCUDA_ERROR_RANDOM;
+
+  return keypair_internal(pk, sk, d.data(), z.data(), batch);
+
+CPA 내부는 난수를 다시 만들지 않고 전달받은 d를 사용한다.
+GPU d_random도 batch * 32바이트만 할당한다.
+
+디캡슐화 키 구조는 이전에도 동일한 구성 원칙을 가지고 있었다.
+이번에는 d/z 생성 책임과 내부 계산 경로를 명시적으로 나눴다.
+
+  dk = dk_PKE || ek || SHA3-256(ek) || z
+
+ML-KEM-1024의 바이트 위치(끝 위치는 미포함):
+  dk[0:1536]     : dk_PKE
+  dk[1536:3104]  : ek 1568바이트
+  dk[3104:3136]  : H(ek) 32바이트
+  dk[3136:3168]  : z 32바이트
+
+관련 현재 코드:
+  memcpy(dk, cpa_sk 항목, 1536);
+  memcpy(dk + 1536, ek, 1568);
+  sha3_256(dk + 3104, ek, 1568);
+  memcpy(dk + 3136, z 항목, 32);
+
+======================================================================
+5. SampleNTT 변경: 16비트 후보 -> 12비트 후보 두 개
+======================================================================
+
+위치:
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+  rej_uniform(), 약 462행
+  호출자 gen_matrix_n(), 약 493행
+
+[이전 핵심 코드]
+  while (ctr < len && pos + 2 <= buflen) {
+      val = buf[pos] | ((uint16_t)buf[pos + 1] << 8);
+      pos += 2;
+      if (val < 19 * KYBER_Q) {
+          val -= (val >> 12) * KYBER_Q;
+          r->coeffs[ctr++].threads[X] = (int16_t)val;
+      }
+  }
+
+2바이트를 16비트 후보로 읽고 19*q 기준을 통과하면 reduction을 수행했다.
+
+[현재 핵심 코드]
+  for (unsigned int pos = 0;
+       ctr < len && pos + 3 <= buflen; pos += 3) {
+      const uint16_t d1 = buf[pos] | ((buf[pos + 1] & 15) << 8);
+      const uint16_t d2 = (buf[pos + 1] >> 4) |
+                          (uint16_t(buf[pos + 2]) << 4);
+      if (d1 < KYBER_Q)
+          r->coeffs[offset + ctr++].threads[item] = d1;
+      if (ctr < len && d2 < KYBER_Q)
+          r->coeffs[offset + ctr++].threads[item] = d2;
+  }
+
+3바이트 b0,b1,b2를 다음과 같이 나눈다.
+  d1 = b0 + 256 * (b1의 하위 4비트)
+  d2 = (b1의 상위 4비트) + 16 * b2
+
+후보 값은 각각 0~4095다.
+  0~3328    : 채택
+  3329~4095 : 버림
+
+변수 자료형이 uint16_t인 것은 12비트 전용 정수형이 없기 때문이다.
+16비트 자료형으로 저장하지만 실제 생성한 후보는 12비트다.
+채택 순서는 d1, d2이며 d1으로 마지막 계수가 채워지면 d2는 기록하지 않는다.
+
+5-1. SHAKE128 출력이 부족한 경우
+
+최초에 SHAKE128 3블록, 즉 168*3=504바이트를 받아 후보를 추출한다.
+계수가 256개보다 적으면 같은 XOF 상태에서 168바이트를 더 squeeze한다.
+168은 3의 배수이므로 블록 사이에 남은 1~2바이트를 이어 붙일 필요가 없다.
+
+[이전 추가 샘플 기록]
+  ctr += rej_uniform(&(a[i].vec[j]) + (ctr * N_TESTS),
+                     KYBER_N - ctr, buf, XOF_BLOCKBYTES);
+
+poly* 포인터를 계수 단위가 아닌 poly 구조체 단위로 크게 이동시키는 문제가
+있었다. 이는 표준 전환 중 발견한 별도의 주소 계산 오류다.
+
+[현재 추가 샘플 기록]
+  ctr += rej_uniform(&(a[i].vec[j]),
+                     KYBER_N - ctr, buf, XOF_BLOCKBYTES, ctr);
+
+다항식 포인터는 유지하고, 이미 채운 계수 수를 offset으로 전달한다.
+함수 안에서는 r->coeffs[offset + ctr]에 이어 쓴다.
+
+5-2. 디캡슐화에만 적용되는가?
+
+아니다. 공개 행렬 생성의 공통 코드다.
+  키 생성             -> gen_matrix_n(transposed=0)
+  캡슐화의 CPA 암호화 -> gen_matrix_n(transposed=1)
+  디캡슐화 재암호화   -> 같은 CPA 암호화 -> gen_matrix_n(transposed=1)
+따라서 세 경로에 모두 적용된다.
+
+======================================================================
+6. 공개 행렬 인덱스 순서: 확인 후 유지
+======================================================================
+
+위치:
+  indcpa.cu: gen_matrix_n(), 약 519~525행
+  symmetric-fips202.cu: kyber_shake128_absorb()
+
+현재 코드(이전에도 같은 순서):
+  if (transposed)
+      kyber_shake128_absorb(&state, seed + o_seed, i, j);
+  else
+      kyber_shake128_absorb(&state, seed + o_seed, j, i);
+
+행렬 저장 위치는 a[i].vec[j]이며 i가 행, j가 열이다.
+kyber_shake128_absorb()는 seed || x || y 순서로 연결한다.
+
+  A[i][j]    : rho || j || i  = 열 다음 행
+  A^T[i][j]  : rho || i || j
+
+전치 생성의 순서가 다른 것은 A^T[i][j] = A[j][i]를 만들기 위한 처리다.
+이 부분은 최종 표준에 필요한 순서였으므로 변경하지 않았다.
+행 먼저/열 먼저를 전치 여부와 무관하게 일괄 교환하면 결과가 틀어진다.
+
+======================================================================
+7. 캡슐화 변경: 사전해시와 후속 KDF 제거
+======================================================================
+
+위치:
+  PQHybrid/src/kyber_wrapper.cu
+  이전 공개 함수: pqcuda_kyber1024_encapsulate_batch()
+  현재 내부 계산: encaps_internal(), 약 515행
+  현재 공개 API: pqcuda_mlkem1024_encapsulate_batch(), 약 585행
+
+7-1. 이전 계산 흐름
+
+  random = 32바이트 난수
+  m = H(random)
+  (prekey, r) = G(m || H(ek))
+  c = CPA.Encrypt(ek, m, r)
+  K = J(prekey || H(c))
+
+이전 사전해시 코드:
+  sha3_256(buffer.data(), random.data() + i * KYBER_SYMBYTES,
+           KYBER_SYMBYTES);
+
+해시 결과를 messages에 복사하여 CPA 암호화했다.
+
+7-2. 현재 계산 흐름
+
+  m = 32바이트 난수
+  (K, r) = G(m || H(ek))
+  c = CPA.Encrypt(ek, m, r)
+  반환 = (c, K)
+
+현재 핵심 코드:
+  SecretArray<64> input{}, kr{};
+  memcpy(input.data(), m + i * 32, 32);
+  sha3_256(input.data() + 32, pk + i * KYBER_PUBLICKEYBYTES,
+           KYBER_PUBLICKEYBYTES);
+  sha3_512(kr.data(), input.data(), input.size());
+  memcpy(keys.data() + i * 32, kr.data(), 32);
+  memcpy(coins.data() + i * 32, kr.data() + 32, 32);
+
+  cpa_encrypt_batch(ct, m, pk, coins.data(), batch);
+  memcpy(ss, keys.data(), keys.size());
+
+input의 구성:
+  input[0:32]  = m
+  input[32:64] = H(ek)
+kr의 구성:
+  kr[0:32]    = K
+  kr[32:64]   = r
+
+7-3. 삭제한 이전 후속 KDF 코드
+
+  memcpy(kr.data(), prekeys.data() + i * KYBER_SYMBYTES,
+         KYBER_SYMBYTES);
+  sha3_256(kr.data() + 32, ct + i * KYBER_CIPHERTEXTBYTES,
+           KYBER_CIPHERTEXTBYTES);
+  shake256(ss + i * KYBER_SSBYTES, KYBER_SSBYTES,
+           kr.data(), kr.size());
+
+이 코드는 “이전 코드”이며 현재 파일에서 찾을 수 없는 것이 정상이다.
+현재는 keys에 보관한 K를 복사해 반환한다.
+
+사전해시 줄을 단순 삭제하는 것도 올바르지 않다. 초기화된 input에
+m을 memcpy해야 한다. 삭제만 하면 m 자리에 0이 남을 수 있다.
+
+======================================================================
+8. 디캡슐화 변경: 정상 키와 J(z || c)의 선택
+======================================================================
+
+위치:
+  PQHybrid/src/kyber_wrapper.cu
+  decaps_internal(), 약 530행
+  PQHybrid/src/mlkem_support.h
+  rejection_key(), 약 41행
+
+복호화하고 재암호화하여 입력 c와 c'를 비교하는 기본 구조는 유지했다.
+차이는 최종 공유 비밀 생성식이다.
+
+[이전]
+  m' = CPA.Decrypt(dk_PKE, c)
+  (prekey', r') = G(m' || 저장된 H(ek))
+  c' = CPA.Encrypt(ek, m', r')
+  선택값 = c==c'이면 prekey', 아니면 z
+  K = J(선택값 || H(c))
+
+[현재]
+  m' = CPA.Decrypt(dk_PKE, c)
+  (K', r') = G(m' || 저장된 H(ek))
+  c' = CPA.Encrypt(ek, m', r')
+  fallback = J(z || c)
+  K = c==c'이면 K', 아니면 fallback
+
+현재 코드의 주요 부분:
+  pqcuda_mlkem::rejection_key(fallback.data(), 항목의 dk, 항목의 c);
+  const uint8_t fail = pqcuda_mlkem::different(항목의 c', 항목의 c, 1568);
+  conditional_move(keys.data() + i * 32, fallback.data(), 32, fail);
+
+rejection_key() 내부:
+  SecretArray<1600> input{};
+  for (size_t i = 0; i < 32; ++i) input[i] = dk[3136 + i];
+  for (size_t i = 0; i < 1568; ++i) input[32 + i] = ct[i];
+  shake256(out, 32, input.data(), input.size());
+
+1600바이트의 의미:
+  z 32바이트 + 원본 암호문 1568바이트
+
+여기에는 H(c)가 아니라 c 자체가 들어간다.
+정상 경로에서는 K'에 후속 SHAKE256을 적용하지 않는다.
+
+8-1. 암묵적 거부와 오류 반환의 구별
+
+  잘못된 길이, 손상된 dk 저장 해시:
+    공개 API의 입력 검사 실패 -> PQCUDA_ERROR_INPUT(-2)
+
+  길이/키 검사를 통과했지만 재암호화한 c'가 c와 다름:
+    대체 공유 비밀 반환 -> 성공과 같은 0
+
+c==c' 조건에 따라 if/else로 다른 계산을 수행하는 대신 다음을 수행한다.
+  - 대체 키를 항상 계산
+  - 암호문 1568바이트 전체를 비교
+  - 마스크 연산으로 K' 또는 fallback 선택
+  - 정상/거부에 같은 성공 반환값 사용
+
+conditional_move()는 기존에도 있던 마스크 선택 함수다.
+새롭게 바뀐 것은 선택 대상이 “prekey 또는 z”에서 “K' 또는 J(z||c)”가
+되었다는 점이다. 전체 하드웨어 수준의 부채널 안전성을 증명한 것은 아니다.
+
+======================================================================
+9. 공개 함수가 static 내부 함수로 바뀐 것인가?
+======================================================================
+
+단순 이름 변경이 아니라 “외부 API 책임”과 “암호 계산 책임”을 분리했다.
+
+[이전]
+  extern "C" int pqcuda_kyber1024_encapsulate_batch(...)
+    -> 기본 인자 검사
+    -> 난수 생성
+    -> KEM 계산
+    -> 결과 반환
+
+[현재]
+  extern "C" int pqcuda_mlkem1024_encapsulate_batch(...)
+    -> 실제 바이트 길이 검사
+    -> 모든 항목의 캡슐화 키 계수 범위 검사
+    -> 운영 난수 m 생성
+    -> static int encaps_internal(...)
+         -> G 계산
+         -> CPA 암호화
+         -> K 반환
+
+keypair와 decaps도 같은 분리 원칙을 적용했다.
+
+  extern "C" : C 이름 규칙으로 외부에서 호출할 공개 API
+  static     : 해당 .cu 파일 안에서만 사용할 내부 함수
+
+외부 프로그램은 encaps_internal()을 직접 호출하지 않는다.
+외부에서는 pqcuda_mlkem1024_encapsulate[_batch]()를 호출한다.
+
+내부 함수를 고정 d/z/m으로 호출하는 경로는 테스트 실행파일에만 있다.
+  PQCUDA_MLKEM_TESTING 매크로를 테스트 타깃에만 정의한다.
+  pqcuda_mlkem1024_test_keygen()
+  pqcuda_mlkem1024_test_encaps()
+운영 shared/static 라이브러리에는 이 테스트 엔트리를 포함하지 않는다.
+
+======================================================================
+10. 공개 API와 실제 바이트 길이 인자
+======================================================================
+
+위치:
+  PQHybrid/include/pqcuda.h, 약 38~68행
+  실제 길이 검사 구현: PQHybrid/src/kyber_wrapper.cu, exact_size() 및 공개 API
+
+[이전 호출]
+  pqcuda_kyber1024_keypair(pk, sk);
+  pqcuda_kyber1024_encapsulate(ct, ss, pk);
+  pqcuda_kyber1024_decapsulate(ss, ct, sk);
+
+[현재 호출]
+  pqcuda_mlkem1024_keypair(ek, 1568, dk, 3168);
+  pqcuda_mlkem1024_encapsulate(c, 1568, K, 32, ek, 1568);
+  pqcuda_mlkem1024_decapsulate(K, 32, c, 1568, dk, 3168);
+
+[현재 배치 호출]
+  pqcuda_mlkem1024_keypair_batch(ek, n*1568, dk, n*3168, n);
+  pqcuda_mlkem1024_encapsulate_batch(c, n*1568, K, n*32, ek, n*1568, n);
+  pqcuda_mlkem1024_decapsulate_batch(K, n*32, c, n*1568, dk, n*3168, n);
+
+길이는 포인터 바로 뒤에 넣는다. 배치에서는 한 항목의 길이가 아니라
+배치 전체 길이를 전달한다. 예를 들어 n=3의 ek 길이는 4704바이트다.
+
+exact_size()는 최대 배치를 먼저 확인하고 정확히 item_size*batch인지 검사한다.
+  배치 범위: 1~32768
+  ek  : 1568바이트/항목
+  dk  : 3168바이트/항목
+  c   : 1568바이트/항목
+  K   : 32바이트/항목
+
+이 인자는 호출자가 실제 길이를 알려줄 수 있게 하는 장치다.
+C 포인터만으로 실제 할당 크기를 자동 탐지하는 기능은 아니다.
+호출자는 올바른 포인터와 실제 길이를 전달해야 한다.
+버퍼는 서로 겹치지 않아야 하며 오류 발생 시 출력은 사용하지 않는다.
+
+오류 코드:
+   0 : PQCUDA_SUCCESS
+  -1 : PQCUDA_ERROR_RUNTIME
+  -2 : PQCUDA_ERROR_INPUT
+  -3 : PQCUDA_ERROR_RANDOM
+
+이전 심볼을 그대로 유지하면서 알고리즘 의미만 바꾸지 않았다.
+  이전 접두사: pqcuda_kyber1024_*
+  현재 접두사: pqcuda_mlkem1024_*
+  이전 상수:   PQCUDA_KYBER1024_*
+  현재 상수:   PQCUDA_MLKEM1024_*
+
+이는 소스 및 ABI 호환성 변경이다. 기존 호출 프로그램은 재수정/재빌드해야 한다.
+튜닝 함수도 새 접두사로 변경했다.
+
+식별 문자열:
+  PQCUDA_ALGORITHM_MLKEM1024         = "ML-KEM-1024-FIPS203"
+  PQCUDA_ALGORITHM_KYBER1024_LEGACY  = "Kyber1024-round2"
+구 식별자 문자열은 과거 알고리즘과 구별하기 위한 것이며, 현재 통합 라이브러리가
+구 Kyber를 별도로 실행할 수 있다는 뜻은 아니다.
+
+======================================================================
+11. 공개키 계수 범위와 디캡슐화 키 해시 검사
+======================================================================
+
+위치: PQHybrid/src/mlkem_support.h
+새로 추가한 지원 헤더다. 공개 API의 내부 계산 호출 전에 사용한다.
+
+11-1. valid_ek(): 약 27행
+
+ek의 구조:
+  앞 1536바이트 = 12비트 계수로 인코딩한 공개 다항식 벡터
+  뒤 32바이트   = 행렬 시드 rho
+
+3바이트에서 12비트 계수 두 개를 읽어 모두 3329 미만인지 검사한다.
+  x = ek[p] | ((ek[p+1] & 15) << 8)
+  y = (ek[p+1] >> 4) | (ek[p+2] << 4)
+  invalid |= (x >= 3329) | (y >= 3329)
+
+이는 SampleNTT와 비트 분해 모양은 비슷하지만 목적이 다르다.
+  SampleNTT : SHAKE 출력의 후보 중 범위 밖 값을 버리고 계속 샘플링
+  valid_ek  : 이미 인코딩된 입력 키에 범위 밖 값이 하나라도 있으면 키를 거부
+
+rho에는 계수 범위 검사를 하지 않는다.
+
+11-2. valid_dk(): 약 36행
+
+  sha3_256(h.data(), dk + 1536, 1568);
+  return different(h.data(), dk + 3104, 32) == 0;
+
+dk 내부 ek를 다시 해시하고 저장된 H(ek)와 비교한다.
+이 검사는 dk의 전체 생성 과정이나 키 쌍의 유효성을 완전히 증명하는 검사는 아니다.
+
+11-3. 배치 검사
+
+공개 캡슐화 API:
+  for (i=0; i<batch; ++i)
+      invalid |= !valid_ek(pk + i*1568);
+
+공개 디캡슐화 API:
+  for (i=0; i<batch; ++i)
+      invalid |= !valid_dk(sk + i*3168);
+
+어느 항목이든 입력 검사에 실패하면 전체 API 호출이 -2를 반환한다.
+항목별 성공/실패 배열을 반환하는 API로 바꾼 것은 아니다.
+
+======================================================================
+12. 민감한 임시값 삭제와 CUDA 오류 처리
+======================================================================
+
+12-1. CPU 지원 객체
+
+mlkem_support.h의 wipe(), SecretBytes, SecretArray를 추가했다.
+
+  inline void wipe(void *p, size_t n) {
+      volatile uint8_t *v = static_cast<volatile uint8_t *>(p);
+      while (n--) *v++ = 0;
+  }
+
+  struct SecretBytes : std::vector<uint8_t> {
+      using std::vector<uint8_t>::vector;
+      ~SecretBytes() { wipe(data(), size()); }
+  };
+
+  template<size_t N> struct SecretArray : std::array<uint8_t,N> {
+      ~SecretArray() { wipe(this->data(), N); }
+  };
+
+이전의 일반 vector/array는 해제나 수명 종료만으로 바이트 삭제를 보장하지 않았다.
+현재는 d/z/m, 메시지, coins, keys, 해시 입력/출력 같은 임시 객체가
+정상 종료·중간 return·예외에 의해 수명을 마칠 때 소멸자에서 지워진다.
+사용자에게 반환한 ek/dk/c/K 출력 버퍼를 내부에서 지우는 것은 아니다.
+
+12-2. GPU 메모리 소유권
+
+kyber_wrapper.cu의 KyberGpuContext를 변경했다.
+  이전: 부분 cudaMalloc 실패 시 함수가 먼저 return하면 일부 임시 포인터가
+        해제되지 않을 수 있었고, 해제 전 민감 버퍼 삭제가 부족했다.
+  현재: 할당 성공 즉시 포인터/크기를 context가 기록한다.
+        오류로 조기 반환해도 소멸자가 모든 소유 버퍼를 정리한다.
+
+finish()의 순서:
+  1) 진행 중인 스트림 작업 완료 확인
+  2) 각 버퍼를 cudaMemsetAsync(...,0,...)로 덮기
+  3) 덮기 작업 완료를 동기화
+  4) cudaFree
+  5) 스트림 파괴
+
+정상 CPA 경로에서는 finish()의 성공 여부도 결과에 반영한다.
+CUDA context 자체가 고장 난 경우 삭제 성공을 보장할 수는 없다.
+
+12-3. CUDA 오류
+
+CPA 경로에서 cudaMemcpyAsync, 스트림 동기화의 반환값을 검사한다.
+indcpa.cu에는 thread_local pipeline_launch_error와
+indcpa_last_launch_error()/record_launch_error()를 추가했다.
+각 CPA 파이프라인 시작 때 초기화하고 커널마다 첫 즉시 launch 오류를 보관한다.
+나중 커널 실행이 성공해도 앞의 launch 오류를 놓치지 않도록 했다.
+
+12-4. 추가로 삭제하는 임시값
+
+  indcpa.cu:
+    domain_seed, expanded
+  poly.cu:
+    poly_getnoise()의 PRF 출력 buf
+  symmetric-fips202.cu:
+    shake256_prf()의 extkey
+  common/fips202_cpu/fips202.c:
+    one-shot SHA3/SHAKE의 state
+  common/fips202_cuda/thread/fips202.cu:
+    one-shot SHA3/SHAKE의 state와 임시 출력, absorb의 임시 바이트 배열
+  PQHybrid/src/main.c:
+    secure_clear()/secure_free(), 비밀키·공유 비밀·hex 입력 임시 버퍼
+
+레지스터/캐시/컴파일러 임시 복제본 전체를 지웠다는 증명은 수행하지 않았다.
+
+======================================================================
+13. 단일 요청, 배치, CLI, 벤치마크 연결
+======================================================================
+
+단일 API가 batch=1로 배치 API를 호출하는 구조 자체는 이전에도 있었다.
+이번에는 새 길이 인자와 ML-KEM 계산으로 연결했다.
+
+[이전]
+  return pqcuda_kyber1024_encapsulate_batch(ct, ss, pk, 1);
+
+[현재]
+  return pqcuda_mlkem1024_encapsulate_batch(
+      ct, ct_len, ss, ss_len, pk, pk_len, 1);
+
+따라서 단일/배치가 서로 다른 KEM 알고리즘을 실행하지 않는다.
+배치별 중간 키는 keys[i*32:(i+1)*32]에 따로 보관한다.
+GPU 스레드의 d/rho/sigma와 CPU의 m/K/r도 항목별로 구분한다.
+
+CLI 위치: PQHybrid/src/main.c
+  run_mlkem()           : 암호 실행
+  run_mlkem_benchmark() : 벤치마크
+
+표시:
+  이전: ML-KEM (Kyber1024) 등 기존 표시
+  현재: ML-KEM-1024 (FIPS 203)
+
+파일명:
+  이전 kyber1024_public_key.hex       -> mlkem1024_public_key.hex
+  이전 kyber1024_private_key.hex      -> mlkem1024_private_key.hex
+  이전 kyber1024_ciphertext.hex       -> mlkem1024_ciphertext.hex
+  이전 kyber1024_shared_key_encap.hex -> mlkem1024_shared_key_encap.hex
+  이전 kyber1024_shared_key_decap.hex -> mlkem1024_shared_key_decap.hex
+
+프로파일:
+  이전 pqcuda_kyber_1024_opN.profile
+  현재 pqcuda_mlkem_fips203_1024_opN.profile
+  N=1 keypair, N=2 encaps, N=3 decaps
+
+기존 Kyber 성능 프로파일을 새 ML-KEM 프로파일로 자동 재사용하지 않도록
+이름을 구별했다. 구간별 프로파일 저장/자동 선택 기능은 이번 작업에 포함하지 않았다.
+배치 직접 입력의 기본 설정 사용과 명시적 저장 프로파일 선택 구조는 유지한다.
+
+벤치마크 스크립트:
+  PQHybrid/scripts/measure_kyber.py
+  PQHybrid/scripts/measure_kyber_key_exchange.py
+    -> 파일명은 유지하고 새 API, 포인터별 길이, mlkem1024_* 결과 파일로 변경
+  PQHybrid/scripts/plot_kyber.py
+    -> 새 mlkem1024_* 결과 파일을 읽도록 변경
+
+민감 버퍼 삭제 비용도 전체 API 실행 시간에 포함되므로 기존 성능 숫자와
+직접 비교할 때 알고리즘 변경뿐 아니라 삭제/검사 비용도 고려해야 한다.
+이번 작업은 새 커널 최적화나 배치 구간 정책을 구현한 작업은 아니다.
+
+======================================================================
+14. 재사용한 부분과 변경하지 않은 부분
+======================================================================
+
+재사용:
+  NTT / 역 NTT
+  다항식·벡터 연산
+  노이즈 생성의 기본 계산
+  압축·해제 및 키/암호문 패킹
+  공개 행렬의 인덱스 순서
+  dk의 구성 원칙
+  공유 비밀의 출력 길이 32바이트
+  단일 API -> 배치 API(batch=1) 구조
+  마스크를 이용하는 conditional_move() 원칙
+  운영 OS RNG
+
+poly.cu와 symmetric-fips202.cu는 중간값 삭제를 추가했지만 기존 수학 계산은
+재사용했다. 결과가 최종 표준과 맞는지는 ACVP ek/dk/c/K 바이트 비교로 확인했다.
+
+과거 standalone 실험 프로그램, 예전 KAT/결과/미커밋 실험 파일은
+이번 통합 ML-KEM 구현의 표준 적합성 근거로 사용하지 않았다.
+기존 사용자 변경과 삭제 상태는 원래대로 보존했다.
+
+======================================================================
+15. 난수 생성기와 인증 상태
+======================================================================
+
+구현: common/randombytes/randombytes.c
+  Linux: getrandom(..., 0)
+  Windows: BCryptGenRandom(..., BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+
+난수 생성 실패는 -3으로 처리한다.
+Linux 부분 반환과 EINTR 처리는 기존 구현을 유지한다.
+운영 API는 d/z/m을 내부에서 생성한다.
+고정 난수 경로는 내부 테스트 실행파일에만 포함한다.
+
+Linux 운영 난수로 실제 키 생성/캡슐화/디캡슐화를 실행했다.
+그러나 OS 난수 API를 사용했다는 사실만으로 FIPS 203 §3.3의 승인된
+RBG 및 필요한 보안 강도를 인증했다고 할 수는 없다.
+이 시스템의 NIST 검증 근거가 제공되지 않아 §3.3 적합성은 확인되지 않았다.
+
+ACVP 예제 벡터 일치, 메모리 검사 통과, FIPS/CMVP 인증은 서로 다른 의미다.
+이번 작업은 알고리즘 결과와 구현 경로를 검증한 것이며 공식 인증 절차가 아니다.
+
+======================================================================
+16. 실제 수행한 검증과 수행하지 않은 검증
+======================================================================
+
+아래 결과는 전환 작업 당시 실행 결과다. 이번 TXT 작성 때문에 테스트 전체를
+다시 실행한 것은 아니다. 현재 남아 있는 CTest 로그도 함께 확인했다.
+
+실행 환경:
+  Linux
+  GPU: NVIDIA GeForce RTX 2080 Ti
+  CUDA Toolkit: 12.6
+  GCC: 13.3
+  build: PQHybrid/build-mlkem-cuda126
+
+초기 제한과 해결:
+  sandbox에서는 GPU 접근이 차단되어 있었다.
+  승인된 GPU 접근 환경에서 실제 GPU 검증을 수행했다.
+  기본 CUDA 13.3은 compute_61을 지원하지 않아서 CUDA 12.6을 사용했다.
+  GPU가 없어 최종 검증을 생략한 상태가 아니다.
+
+ACVP 데이터:
+  키 생성 ML-KEM-1024 사례                25개
+  캡슐화 ML-KEM-1024 사례                 25개
+  디캡슐화 사례                           10개
+    정상 5개 / 수정된 암호문 거부 5개
+  encapsulationKeyCheck                  10개
+  decapsulationKeyCheck                  10개
+  총                                     80개
+
+비교 대상:
+  키 생성 ek와 dk 전체 바이트
+  캡슐화 c와 K 전체 바이트
+  정상 및 암묵적 거부 디캡슐화 K 전체 바이트
+
+추가 검사:
+  - 모든 공식 계산 벡터를 단일 요청으로 비교
+  - 서로 다른 고정 입력을 배치 2/25/33으로 묶어서 비교
+  - 배치 33의 마지막 불완전 CUDA block 및 반복된 입력 포함
+  - 생성한 결과가 개별 벡터의 단일 결과와 일치
+  - 공개 API가 d/z/m을 공급받는 운영 경로도 테스트용 RNG 대체로 비교
+  - 잘못된 공개키 계수, 손상된 dk 해시, 잘못된 암호문 길이 거부
+  - 배치 마지막 항목의 손상도 전체 입력 검사에서 거부
+  - 난수 실패 및 잘못된 배치/길이를 GPU 실행 전에 처리
+  - 기본 설정, 32-thread 프로파일, 배치 33 튜닝 설정에서 공식 결과 확인
+  - shared/static CLI: OS RNG 왕복 배치 1/3
+  - shared/static CLI: 공식 정상/거부 입력의 파일 로딩/공유 비밀 출력 비교
+
+최종 CTest: 10/10 통과, 총 11.71초
+  1. mlkem_cli_pqcuda_test
+  2. mlkem_cli_pqcuda_test_static
+  3. mlkem_acvp
+  4. mlkem_support
+  5. common_crypto_roundtrip
+  6. fips202_cpu
+  7. fips202_cuda
+  8. dilithium_launch
+  9. benchmark_policy
+  10. platform
+
+CUDA Compute Sanitizer:
+  memcheck로 최종 ACVP/배치/튜닝 테스트 실행
+  프로그램 exit 0
+  ERROR SUMMARY: 0 errors
+
+벤치마크:
+  measure_kyber_key_exchange.py --batches 1 33 실행 성공
+  커널별 튜닝, 준비, 워밍업, 10회 키 교환 측정, 공유 비밀 일치 검사
+  통과. 이 실행은 작은 범위의 동작 확인이며 전체 성능 sweep은 아니다.
+
+심볼 검사:
+  운영 libpqcuda.so에 구 pqcuda_kyber1024_* 심볼 없음
+  고정 d/z/m 테스트 엔트리 심볼 없음
+
+기타:
+  Python 스크립트 문법 검사
+  git diff --check
+  기존 Dilithium 2/3/5 왕복 등 회귀 검사 통과
+
+수행하지 않은 검증:
+  Windows/MSVC 빌드, BCrypt 실제 실행
+  다른 GPU/드라이버 조합
+  최대 배치 32768의 ACVP 실행
+  전체 성능 배치 sweep
+  모든 레지스터/캐시/컴파일러 복제본 삭제의 증명
+  기계어/하드웨어 수준 부채널 평가 및 타이밍 안전성 증명
+  RBG/entropy source의 NIST 승인·인증 확인
+  공식 ACVP/CAVP/CMVP 인증 절차
+
+======================================================================
+17. 검증 재현 명령과 관련 파일
+======================================================================
+
+명령은 PQCUDA 루트에서 실행한다.
+GPU와 CUDA Toolkit 접근 권한이 필요하다.
+
+빌드:
+  cmake -S PQHybrid -B PQHybrid/build-mlkem-cuda126 \
+    -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
+    -DCMAKE_CUDA_ARCHITECTURES=61 -DBUILD_TESTING=ON
+  cmake --build PQHybrid/build-mlkem-cuda126 -j 4
+
+전체 테스트:
+  ctest --test-dir PQHybrid/build-mlkem-cuda126 --output-on-failure
+
+ML-KEM 테스트만:
+  ctest --test-dir PQHybrid/build-mlkem-cuda126 -R mlkem --output-on-failure
+
+CUDA 메모리 검사:
+  /usr/local/cuda-12.6/bin/compute-sanitizer --tool memcheck --error-exitcode 99 \
+    PQHybrid/build-mlkem-cuda126/pqcuda_mlkem_acvp_test \
+    PQHybrid/tests/acvp/mlkem1024.txt
+
+라이브러리 키 교환 벤치마크:
+  python3 PQHybrid/scripts/measure_kyber_key_exchange.py \
+    --library PQHybrid/build-mlkem-cuda126/libpqcuda.so \
+    --batches 1 33 --output /tmp/pqcuda_mlkem1024_key_exchange.csv
+
+주의: 위 architecture=61은 당시 빌드 설정이다.
+다른 Toolkit/GPU에서는 해당 환경이 지원하는 architecture로 바꿔야 한다.
+
+테스트/도구 파일:
+  PQHybrid/tests/mlkem_acvp_test.cpp
+  PQHybrid/tests/mlkem_acvp_vectors.h
+  PQHybrid/tests/mlkem_support_test.cpp
+  PQHybrid/tests/mlkem_cli_test.py
+  PQHybrid/tests/common_crypto_roundtrip_test.cpp
+  PQHybrid/tests/acvp/mlkem1024.txt
+  PQHybrid/scripts/import_mlkem_acvp.py
+
+기존 검증 로그:
+  PQHybrid/build-mlkem-cuda126/Testing/Temporary/LastTest.log
+벤치마크 CSV:
+  /tmp/pqcuda_mlkem1024_key_exchange.csv
+
+build 디렉터리와 /tmp 파일은 재빌드/정리 과정에서 없어질 수 있다.
+이 TXT에는 당시 확인 결과를 남겼고, 공식 벡터는 프로젝트 안에 저장되어 있다.
+
+원본 JSON에서 fixture 재생성:
+  python3 PQHybrid/scripts/import_mlkem_acvp.py \
+    keygen.json encapdecap.json output.txt
+
+현재 fixture SHA-256:
+  f10e421fda7a29ff6eff3e51004210ec0151c30b9ed21d5cd0201ec388490fa5
+원본 JSON SHA-256은 fixture의 # 주석 헤더에 기록되어 있다.
+
+기준 문서와 원본 벡터 URL:
+  https://nvlpubs.nist.gov/nistpubs/FIPS/NIST.FIPS.203.pdf
+  https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files/ML-KEM-keyGen-FIPS203
+  https://github.com/usnistgov/ACVP-Server/tree/master/gen-val/json-files/ML-KEM-encapDecap-FIPS203
+
+검토 범위:
+  FIPS 203 최종본 §3.3, §4.2.2, §5~§8, 부록 C
+  SampleNTT는 알고리즘 7
+  공개 API 입력 검사는 §7
+
+======================================================================
+18. 수정 파일을 다시 볼 때의 순서
+======================================================================
+
+1) PQHybrid/include/pqcuda.h
+     크기 상수, 길이 인자, 새 API 이름을 먼저 확인한다.
+2) PQHybrid/src/kyber_wrapper.cu의 공개 API
+     입력 검사와 d/z/m 생성 책임을 확인한다.
+3) 같은 파일의 keypair_internal / encaps_internal / decaps_internal
+     이전과 현재 공유 비밀 계산식을 비교한다.
+4) ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+     keypair_seed_n -> rej_uniform -> gen_matrix_n 순으로 본다.
+5) PQHybrid/src/mlkem_support.h
+     valid_ek / valid_dk / rejection_key / wipe를 확인한다.
+6) GPU context와 common/fips202_* 파일
+     중간값 삭제와 오류 처리 변경을 확인한다.
+7) PQHybrid/src/main.c와 CMakeLists.txt
+     실제 실행/벤치마크/테스트가 새 API로 연결되는지 확인한다.
+8) tests의 ACVP 비교 코드와 공식 fixture
+     계산 결과가 맞다는 근거를 확인한다.
+
+다음 수정 파일도 관련된다.
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.h
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/poly.cu
+  ML-KEM/Kyber1024/Kyber_GPU_Batched/symmetric-fips202.cu
+  common/fips202_cpu/fips202.c
+  common/fips202_cuda/thread/fips202.cu
+  PQHybrid/scripts/measure_kyber.py
+  PQHybrid/scripts/measure_kyber_key_exchange.py
+  PQHybrid/scripts/plot_kyber.py
+  PQHybrid/README.md
+  PQHybrid/docs/MLKEM1024_MIGRATION.md
+
+부록에는 수정 전/현재 주요 함수 원문이 이어진다.
+
+
+======================================================================
+부록 A. 키 생성 시드 확장과 SampleNTT: 이전 코드 (Git 기준)
+======================================================================
+
+
+파일: ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+함수: keypair_seed_n
+해당 버전의 시작 줄: 35
+
+__global__ void keypair_seed_n(int count, unsigned char *output, unsigned char *input) {
+    const int item = blockIdx.x * blockDim.x + threadIdx.x;
+    if (item >= count) return;
+    unsigned char expanded[64];
+    sha3_512(expanded, input + item * KYBER_SYMBYTES, KYBER_SYMBYTES);
+    for (int i = 0; i < KYBER_SYMBYTES; ++i) {
+        output[item * KYBER_SYMBYTES + i] = expanded[i];
+        output[(count + item) * KYBER_SYMBYTES + i] = expanded[KYBER_SYMBYTES + i];
+    }
+}
+
+
+파일: ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+함수: rej_uniform
+해당 버전의 시작 줄: 445
+
+__device__  unsigned int rej_uniform(poly* r, unsigned int len,
+	unsigned char* buf, unsigned int buflen)
+{
+	int X = threadIdx.x + blockIdx.x * blockDim.x;
+
+	unsigned int ctr, pos;
+	uint16_t val;
+
+	//printf("\n UNIFORM G:\n ");
+
+	ctr = pos = 0;
+	while (ctr < len && pos + 2 <= buflen)
+	{
+		val = buf[pos] | ((uint16_t)buf[pos + 1] << 8);
+		pos += 2;
+
+		if (val < 19 * KYBER_Q)
+		{
+			val -= (val >> 12) * KYBER_Q; // Barrett reduction
+			r->coeffs[ctr++].threads[X] = (int16_t)val;
+
+			//printf(" %5d = %5d | ", (ctr - 1), val);
+
+			//if ((((ctr - 1) + 1) % 8) == 0)
+			//{
+				//printf("\n");
+			//}
+
+		}
+	}
+
+	return ctr;
+}
+
+
+======================================================================
+부록 B. 키 생성 시드 확장과 SampleNTT: 현재 코드
+======================================================================
+
+
+파일: ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+함수: keypair_seed_n
+해당 버전의 시작 줄: 35
+
+__global__ void keypair_seed_n(int count, unsigned char *output, unsigned char *input) {
+    const int item = blockIdx.x * blockDim.x + threadIdx.x;
+    if (item >= count) return;
+    unsigned char domain_seed[KYBER_SYMBYTES + 1];
+    for (int i = 0; i < KYBER_SYMBYTES; ++i)
+        domain_seed[i] = input[item * KYBER_SYMBYTES + i];
+    domain_seed[KYBER_SYMBYTES] = KYBER_K;
+    unsigned char expanded[64];
+    sha3_512(expanded, domain_seed, sizeof(domain_seed));
+    for (int i = 0; i < KYBER_SYMBYTES; ++i) {
+        output[item * KYBER_SYMBYTES + i] = expanded[i];
+        output[(count + item) * KYBER_SYMBYTES + i] = expanded[KYBER_SYMBYTES + i];
+    }
+    volatile unsigned char *wipe = expanded;
+    for (int i = 0; i < 64; ++i) wipe[i] = 0;
+    wipe = domain_seed;
+    for (int i = 0; i < KYBER_SYMBYTES + 1; ++i) wipe[i] = 0;
+}
+
+
+파일: ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+함수: rej_uniform
+해당 버전의 시작 줄: 462
+
+__device__ unsigned int rej_uniform(poly* r, unsigned int len, unsigned char* buf, unsigned int buflen, unsigned int offset = 0)
+{
+    const int item = threadIdx.x + blockIdx.x * blockDim.x;
+
+    unsigned int ctr = 0;
+    
+	for (unsigned int pos = 0; ctr < len && pos + 3 <= buflen; pos += 3) {
+        const uint16_t d1 = buf[pos] | ((buf[pos + 1] & 15) << 8);
+        const uint16_t d2 = (buf[pos + 1] >> 4) | (uint16_t(buf[pos + 2]) << 4);
+        if (d1 < KYBER_Q) r->coeffs[offset + ctr++].threads[item] = d1;
+        if (ctr < len && d2 < KYBER_Q) r->coeffs[offset + ctr++].threads[item] = d2;
+    }
+    
+	return ctr;
+}
+
+
+======================================================================
+부록 C. KEM 계산: 이전 공개 배치 함수 (Git 기준)
+======================================================================
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_kyber1024_keypair_batch
+해당 버전의 시작 줄: 514
+
+extern "C" int pqcuda_kyber1024_keypair_batch(uint8_t *pk, uint8_t *sk, size_t batch) 
+{
+    if (!pk || !sk || !valid_batch(batch)) return -1;
+    std::vector<uint8_t> cpa_sk(batch * KYBER_INDCPA_SECRETKEYBYTES);
+    std::vector<uint8_t> fallback(batch * KYBER_SYMBYTES);
+    if (!pqcuda_random_bytes(fallback.data(), fallback.size()) ||
+        cpa_keypair_batch(pk, cpa_sk.data(), batch) != 0) return -1;
+    for (size_t i = 0; i < batch; ++i) {
+        uint8_t *item_sk = sk + i * KYBER_SECRETKEYBYTES;
+        const uint8_t *item_pk = pk + i * KYBER_PUBLICKEYBYTES;
+        std::memcpy(item_sk, cpa_sk.data() + i * KYBER_INDCPA_SECRETKEYBYTES,
+                    KYBER_INDCPA_SECRETKEYBYTES);
+        std::memcpy(item_sk + KYBER_INDCPA_SECRETKEYBYTES, item_pk,
+                    KYBER_PUBLICKEYBYTES);
+        sha3_256(item_sk + KYBER_SECRETKEYBYTES - 64, item_pk,
+                 KYBER_PUBLICKEYBYTES);
+        std::memcpy(item_sk + KYBER_SECRETKEYBYTES - 32,
+                    fallback.data() + i * KYBER_SYMBYTES, KYBER_SYMBYTES);
+    }
+    return 0;
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_kyber1024_encapsulate_batch
+해당 버전의 시작 줄: 536
+
+extern "C" int pqcuda_kyber1024_encapsulate_batch(
+    uint8_t *ct, uint8_t *ss, const uint8_t *pk, size_t batch) {
+    if (!ct || !ss || !pk || !valid_batch(batch)) return -1;
+    std::vector<uint8_t> messages(batch * KYBER_SYMBYTES);
+    std::vector<uint8_t> coins(batch * KYBER_SYMBYTES);
+    std::vector<uint8_t> prekeys(batch * KYBER_SYMBYTES);
+    std::vector<uint8_t> random(batch * KYBER_SYMBYTES);
+    if (!pqcuda_random_bytes(random.data(), random.size())) return -1;
+    for (size_t i = 0; i < batch; ++i) {
+        std::array<uint8_t, 64> buffer{}, kr{};
+        sha3_256(buffer.data(), random.data() + i * KYBER_SYMBYTES,
+                 KYBER_SYMBYTES);
+        sha3_256(buffer.data() + 32, pk + i * KYBER_PUBLICKEYBYTES,
+                 KYBER_PUBLICKEYBYTES);
+        sha3_512(kr.data(), buffer.data(), buffer.size());
+        std::memcpy(prekeys.data() + i * KYBER_SYMBYTES, kr.data(), KYBER_SYMBYTES);
+        std::memcpy(messages.data() + i * KYBER_SYMBYTES, buffer.data(),
+                    KYBER_SYMBYTES);
+        std::memcpy(coins.data() + i * KYBER_SYMBYTES, kr.data() + 32,
+                    KYBER_SYMBYTES);
+    }
+    if (cpa_encrypt_batch(ct, messages.data(), pk, coins.data(), batch) != 0)
+        return -1;
+    for (size_t i = 0; i < batch; ++i) {
+        std::array<uint8_t, 64> kr{};
+        std::memcpy(kr.data(), prekeys.data() + i * KYBER_SYMBYTES,
+                    KYBER_SYMBYTES);
+        std::memcpy(kr.data() + 32, coins.data() + i * KYBER_SYMBYTES,
+                    KYBER_SYMBYTES);
+        sha3_256(kr.data() + 32, ct + i * KYBER_CIPHERTEXTBYTES,
+                 KYBER_CIPHERTEXTBYTES);
+        shake256(ss + i * KYBER_SSBYTES, KYBER_SSBYTES, kr.data(), kr.size());
+    }
+    return 0;
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_kyber1024_decapsulate_batch
+해당 버전의 시작 줄: 572
+
+extern "C" int pqcuda_kyber1024_decapsulate_batch(
+    uint8_t *ss, const uint8_t *ct, const uint8_t *sk, size_t batch) {
+    if (!ss || !ct || !sk || !valid_batch(batch)) return -1;
+    std::vector<uint8_t> cpa_sk(batch * KYBER_INDCPA_SECRETKEYBYTES);
+    std::vector<uint8_t> public_keys(batch * KYBER_PUBLICKEYBYTES);
+    std::vector<uint8_t> messages(batch * KYBER_SYMBYTES);
+    std::vector<uint8_t> coins(batch * KYBER_SYMBYTES);
+    std::vector<uint8_t> prekeys(batch * KYBER_SYMBYTES);
+    std::vector<uint8_t> comparisons(batch * KYBER_CIPHERTEXTBYTES);
+    for (size_t i = 0; i < batch; ++i) {
+        const uint8_t *item_sk = sk + i * KYBER_SECRETKEYBYTES;
+        std::memcpy(cpa_sk.data() + i * KYBER_INDCPA_SECRETKEYBYTES, item_sk,
+                    KYBER_INDCPA_SECRETKEYBYTES);
+        std::memcpy(public_keys.data() + i * KYBER_PUBLICKEYBYTES,
+                    item_sk + KYBER_INDCPA_SECRETKEYBYTES, KYBER_PUBLICKEYBYTES);
+    }
+    if (cpa_decrypt_batch(messages.data(), ct, cpa_sk.data(), batch) != 0)
+        return -1;
+    for (size_t i = 0; i < batch; ++i) {
+        std::array<uint8_t, 64> buffer{}, kr{};
+        std::memcpy(buffer.data(), messages.data() + i * KYBER_SYMBYTES,
+                    KYBER_SYMBYTES);
+        std::memcpy(buffer.data() + 32,
+                    sk + i * KYBER_SECRETKEYBYTES + KYBER_SECRETKEYBYTES - 64,
+                    KYBER_SYMBYTES);
+        sha3_512(kr.data(), buffer.data(), buffer.size());
+        std::memcpy(prekeys.data() + i * KYBER_SYMBYTES, kr.data(), KYBER_SYMBYTES);
+        std::memcpy(coins.data() + i * KYBER_SYMBYTES, kr.data() + 32,
+                    KYBER_SYMBYTES);
+    }
+    if (cpa_encrypt_batch(comparisons.data(), messages.data(),
+                          public_keys.data(), coins.data(), batch) != 0) return -1;
+    for (size_t i = 0; i < batch; ++i) {
+        std::array<uint8_t, 64> kr{};
+        std::memcpy(kr.data(), prekeys.data() + i * KYBER_SYMBYTES,
+                    KYBER_SYMBYTES);
+        std::memcpy(kr.data() + 32, coins.data() + i * KYBER_SYMBYTES,
+                    KYBER_SYMBYTES);
+        uint8_t different = 0;
+        for (size_t j = 0; j < KYBER_CIPHERTEXTBYTES; ++j)
+            different |= comparisons[i * KYBER_CIPHERTEXTBYTES + j] ^
+                         ct[i * KYBER_CIPHERTEXTBYTES + j];
+        different = static_cast<uint8_t>(
+            (static_cast<uint16_t>(different) + 255) >> 8);
+        sha3_256(kr.data() + 32, ct + i * KYBER_CIPHERTEXTBYTES,
+                 KYBER_CIPHERTEXTBYTES);
+        conditional_move(kr.data(),
+                         sk + i * KYBER_SECRETKEYBYTES + KYBER_SECRETKEYBYTES - 32,
+                         KYBER_SYMBYTES, different);
+        shake256(ss + i * KYBER_SSBYTES, KYBER_SSBYTES, kr.data(), kr.size());
+    }
+    return 0;
+}
+
+
+======================================================================
+부록 D. KEM 계산: 현재 내부 함수
+======================================================================
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: keypair_internal
+해당 버전의 시작 줄: 501
+
+static int keypair_internal(uint8_t *pk, uint8_t *sk, const uint8_t *d, const uint8_t *z, size_t batch) {
+    SecretBytes cpa_sk(batch * KYBER_INDCPA_SECRETKEYBYTES);
+    if (cpa_keypair_batch(pk, cpa_sk.data(), d, batch) != 0) return -1;
+    for (size_t i = 0; i < batch; ++i) {
+        uint8_t *dk = sk + i * KYBER_SECRETKEYBYTES;
+        const uint8_t *ek = pk + i * KYBER_PUBLICKEYBYTES;
+        std::memcpy(dk, cpa_sk.data() + i * KYBER_INDCPA_SECRETKEYBYTES, KYBER_INDCPA_SECRETKEYBYTES);
+        std::memcpy(dk + KYBER_INDCPA_SECRETKEYBYTES, ek, KYBER_PUBLICKEYBYTES);
+        sha3_256(dk + KYBER_SECRETKEYBYTES - 64, ek, KYBER_PUBLICKEYBYTES);
+        std::memcpy(dk + KYBER_SECRETKEYBYTES - 32, z + i * 32, 32);
+    }
+    return 0;
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: encaps_internal
+해당 버전의 시작 줄: 515
+
+static int encaps_internal(uint8_t *ct, uint8_t *ss, const uint8_t *pk, const uint8_t *m, size_t batch) {
+    SecretBytes coins(batch * 32), keys(batch * 32);
+    
+    for (size_t i = 0; i < batch; ++i) {
+        SecretArray<64> input{}, kr{};
+        std::memcpy(input.data(), m + i * 32, 32);
+        sha3_256(input.data() + 32, pk + i * KYBER_PUBLICKEYBYTES, KYBER_PUBLICKEYBYTES);
+        sha3_512(kr.data(), input.data(), input.size());
+        std::memcpy(keys.data() + i * 32, kr.data(), 32);
+        std::memcpy(coins.data() + i * 32, kr.data() + 32, 32);
+    }
+    
+    if (cpa_encrypt_batch(ct, m, pk, coins.data(), batch) != 0) return -1;
+    std::memcpy(ss, keys.data(), keys.size());
+    
+    return 0;
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: decaps_internal
+해당 버전의 시작 줄: 533
+
+static int decaps_internal(uint8_t *ss, const uint8_t *ct, const uint8_t *sk, size_t batch) {
+    SecretBytes cpa_sk(batch * KYBER_INDCPA_SECRETKEYBYTES);
+    SecretBytes public_keys(batch * KYBER_PUBLICKEYBYTES);
+    SecretBytes messages(batch * 32), coins(batch * 32), keys(batch * 32);
+    SecretBytes comparisons(batch * KYBER_CIPHERTEXTBYTES);
+    
+    for (size_t i = 0; i < batch; ++i) {
+        const uint8_t *dk = sk + i * KYBER_SECRETKEYBYTES;
+        std::memcpy(cpa_sk.data() + i * KYBER_INDCPA_SECRETKEYBYTES, dk, KYBER_INDCPA_SECRETKEYBYTES);
+        std::memcpy(public_keys.data() + i * KYBER_PUBLICKEYBYTES, dk + KYBER_INDCPA_SECRETKEYBYTES, KYBER_PUBLICKEYBYTES);
+    }
+    
+    if (cpa_decrypt_batch(messages.data(), ct, cpa_sk.data(), batch) != 0) return -1;
+    
+    for (size_t i = 0; i < batch; ++i) {
+        SecretArray<64> input{}, kr{};
+        std::memcpy(input.data(), messages.data() + i * 32, 32);
+        std::memcpy(input.data() + 32, sk + i * KYBER_SECRETKEYBYTES + KYBER_SECRETKEYBYTES - 64, 32);
+        sha3_512(kr.data(), input.data(), input.size());
+        std::memcpy(keys.data() + i * 32, kr.data(), 32);
+        std::memcpy(coins.data() + i * 32, kr.data() + 32, 32);
+    }
+    
+    if (cpa_encrypt_batch(comparisons.data(), messages.data(), public_keys.data(), coins.data(), batch) != 0) return -1;
+    
+    for (size_t i = 0; i < batch; ++i) {
+        SecretArray<32> fallback{};
+        // Always compute J(z || c), compare all bytes, and select with a mask.
+        pqcuda_mlkem::rejection_key(fallback.data(), sk + i * KYBER_SECRETKEYBYTES, ct + i * KYBER_CIPHERTEXTBYTES);
+        const uint8_t fail = pqcuda_mlkem::different( comparisons.data() + i * KYBER_CIPHERTEXTBYTES, ct + i * KYBER_CIPHERTEXTBYTES, KYBER_CIPHERTEXTBYTES);
+        conditional_move(keys.data() + i * 32, fallback.data(), 32, fail);
+    }
+
+    std::memcpy(ss, keys.data(), keys.size());
+    return 0; // Implicit rejection has the same return status as acceptance.
+}
+
+
+======================================================================
+부록 E. 현재 공개 배치 API와 단일 요청 API
+======================================================================
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_mlkem1024_keypair_batch
+해당 버전의 시작 줄: 574
+
+extern "C" int pqcuda_mlkem1024_keypair_batch(uint8_t *pk, size_t pk_len, uint8_t *sk, size_t sk_len, size_t batch) {
+    if (!pk || !sk || !exact_size(pk_len, 1568, batch) || !exact_size(sk_len, 3168, batch)) return PQCUDA_ERROR_INPUT;
+    try {
+        SecretBytes d(batch * 32), z(batch * 32);
+        if (!pqcuda_random_bytes(d.data(), d.size()) || !pqcuda_random_bytes(z.data(), z.size())) return PQCUDA_ERROR_RANDOM;
+        return keypair_internal(pk, sk, d.data(), z.data(), batch);
+    } catch (...) { return PQCUDA_ERROR_RUNTIME; }
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_mlkem1024_encapsulate_batch
+해당 버전의 시작 줄: 583
+
+extern "C" int pqcuda_mlkem1024_encapsulate_batch(uint8_t *ct, size_t ct_len, uint8_t *ss, size_t ss_len, const uint8_t *pk, size_t pk_len, size_t batch) {
+    if (!ct || !ss || !pk || !exact_size(ct_len, 1568, batch) || !exact_size(ss_len, 32, batch) || !exact_size(pk_len, 1568, batch))
+        return PQCUDA_ERROR_INPUT;
+    unsigned invalid = 0;
+    for (size_t i = 0; i < batch; ++i)
+        invalid |= !pqcuda_mlkem::valid_ek(pk + i * 1568);
+    if (invalid) return PQCUDA_ERROR_INPUT;
+    try {
+        SecretBytes m(batch * 32);
+        if (!pqcuda_random_bytes(m.data(), m.size())) return PQCUDA_ERROR_RANDOM;
+        return encaps_internal(ct, ss, pk, m.data(), batch);
+    } catch (...) { return PQCUDA_ERROR_RUNTIME; }
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_mlkem1024_decapsulate_batch
+해당 버전의 시작 줄: 597
+
+extern "C" int pqcuda_mlkem1024_decapsulate_batch(uint8_t *ss, size_t ss_len, const uint8_t *ct, size_t ct_len, const uint8_t *sk, size_t sk_len, size_t batch) {
+    if (!ss || !ct || !sk || !exact_size(ss_len, 32, batch) || !exact_size(ct_len, 1568, batch) || !exact_size(sk_len, 3168, batch))
+        return PQCUDA_ERROR_INPUT;
+    unsigned invalid = 0;
+    for (size_t i = 0; i < batch; ++i)
+        invalid |= !pqcuda_mlkem::valid_dk(sk + i * 3168);
+    if (invalid) return PQCUDA_ERROR_INPUT;
+    try { return decaps_internal(ss, ct, sk, batch); }
+    catch (...) { return PQCUDA_ERROR_RUNTIME; }
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_mlkem1024_keypair
+해당 버전의 시작 줄: 608
+
+extern "C" int pqcuda_mlkem1024_keypair(uint8_t *pk, size_t pk_len, uint8_t *sk, size_t sk_len) {
+    return pqcuda_mlkem1024_keypair_batch(pk, pk_len, sk, sk_len, 1);
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_mlkem1024_encapsulate
+해당 버전의 시작 줄: 611
+
+extern "C" int pqcuda_mlkem1024_encapsulate(uint8_t *ct, size_t ct_len, uint8_t *ss, size_t ss_len, const uint8_t *pk, size_t pk_len) {
+    return pqcuda_mlkem1024_encapsulate_batch(ct, ct_len, ss, ss_len, pk, pk_len, 1);
+}
+
+
+파일: PQHybrid/src/kyber_wrapper.cu
+함수: pqcuda_mlkem1024_decapsulate
+해당 버전의 시작 줄: 614
+
+extern "C" int pqcuda_mlkem1024_decapsulate(uint8_t *ss, size_t ss_len, const uint8_t *ct, size_t ct_len, const uint8_t *sk, size_t sk_len) {
+    return pqcuda_mlkem1024_decapsulate_batch(ss, ss_len, ct, ct_len, sk, sk_len, 1);
+}
+
+
+======================================================================
+부록 F. 새 지원 헤더 전체
+======================================================================
+파일: PQHybrid/src/mlkem_support.h
+
+#ifndef PQCUDA_MLKEM_SUPPORT_H
+#define PQCUDA_MLKEM_SUPPORT_H
+#include <array>
+#include <vector>
+#include <cstdint>
+#include <cstddef>
+#include "fips202_cpu/fips202.h"
+
+namespace pqcuda_mlkem {
+inline void wipe(void *p, size_t n) {
+    volatile uint8_t *v = static_cast<volatile uint8_t *>(p);
+    while (n--) *v++ = 0;
+}
+struct SecretBytes : std::vector<uint8_t> {
+    using std::vector<uint8_t>::vector;
+    ~SecretBytes() { wipe(data(), size()); }
+};
+template<size_t N> struct SecretArray : std::array<uint8_t, N> {
+    ~SecretArray() { wipe(this->data(), N); }
+};
+inline uint8_t different(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint32_t diff = 0;
+    for (size_t i = 0; i < n; ++i) diff |= a[i] ^ b[i];
+    return static_cast<uint8_t>((diff + 255) >> 8);
+}
+// FIPS 203 section 7.2: ByteEncode_12(ByteDecode_12(t)) == t.
+inline bool valid_ek(const uint8_t *ek) {
+    unsigned invalid = 0;
+    for (size_t p = 0; p < 1536; p += 3) {
+        const unsigned x = ek[p] | ((ek[p + 1] & 15u) << 8);
+        const unsigned y = (ek[p + 1] >> 4) | (unsigned(ek[p + 2]) << 4);
+        invalid |= unsigned(x >= 3329) | unsigned(y >= 3329);
+    }
+    return invalid == 0;
+}
+inline bool valid_dk(const uint8_t *dk) {
+    SecretArray<32> h{};
+    sha3_256(h.data(), dk + 1536, 1568);
+    return different(h.data(), dk + 3104, 32) == 0;
+}
+inline void rejection_key(uint8_t *out, const uint8_t *dk, const uint8_t *ct) {
+    SecretArray<1600> input{};
+    for (size_t i = 0; i < 32; ++i) input[i] = dk[3136 + i];
+    for (size_t i = 0; i < 1568; ++i) input[32 + i] = ct[i];
+    shake256(out, 32, input.data(), input.size());
+}
+}
+#endif
+
+
+======================================================================
+부록 G. 코드 스냅샷 식별 정보
+======================================================================
+
+PQHybrid/src/kyber_wrapper.cu
+  SHA-256: b0611478a53cbcc20bd355c8200c1d29bf18e67da79c020a6b3feb9a381527da
+
+ML-KEM/Kyber1024/Kyber_GPU_Batched/indcpa.cu
+  SHA-256: 6042cd51db16a3139ed529b4cf23755e70966ebedec9e4814a5d6d5ac739776f
+
+PQHybrid/src/mlkem_support.h
+  SHA-256: 37a2b8e56da3dec26de18cd728de43f3f239e5d4604f4219c5533401b95ee673
+
+PQHybrid/include/pqcuda.h
+  SHA-256: 556cfd7b11a1a5b6adbb1d2792cd460e16d39a4a468023abee65a9169b4af864
+
+
+문서 끝. 이 TXT는 전환 내용을 기록한 문서이며 실행 코드가 아니다.

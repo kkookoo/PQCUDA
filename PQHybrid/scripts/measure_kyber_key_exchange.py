@@ -1,4 +1,4 @@
-"""Measure complete Kyber key exchanges through the PQCUDA library."""
+"""Measure complete ML-KEM-1024 key exchanges through the PQCUDA library."""
 import argparse
 import csv
 import ctypes
@@ -11,9 +11,9 @@ def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--library', type=Path,
-                        default=root / 'build-cuda126/libpqcuda.so')
+                        default=root / 'build-mlkem-cuda126/libpqcuda.so')
     parser.add_argument('--output', type=Path,
-                        default=root / 'results/kyber_key_exchange.csv')
+                        default=root / 'results/mlkem1024_key_exchange.csv')
     parser.add_argument('--batches', type=int, nargs='+',
                         default=[1024, 4096, 16384, 32768])
     args = parser.parse_args()
@@ -21,22 +21,22 @@ def main():
     lib = ctypes.CDLL(str(args.library.resolve()))
     size = ctypes.c_size_t
     byte_ptr = ctypes.POINTER(ctypes.c_uint8)
-    lib.pqcuda_kyber1024_max_batch_size.restype = size
-    lib.pqcuda_kyber1024_tuned_kernel_count.restype = size
-    lib.pqcuda_kyber1024_tune_launch_profile.argtypes = [size]
-    lib.pqcuda_kyber1024_tuned_kernel_name.argtypes = [size]
-    lib.pqcuda_kyber1024_tuned_kernel_name.restype = ctypes.c_char_p
-    lib.pqcuda_kyber1024_tuned_kernel_threads.argtypes = [size]
-    lib.pqcuda_kyber1024_tuned_kernel_threads.restype = size
-    lib.pqcuda_kyber1024_apply_launch_profile.argtypes = [ctypes.POINTER(size), size]
-    lib.pqcuda_kyber1024_keypair_batch.argtypes = [byte_ptr, byte_ptr, size]
-    lib.pqcuda_kyber1024_encapsulate_batch.argtypes = [byte_ptr, byte_ptr, byte_ptr, size]
-    lib.pqcuda_kyber1024_decapsulate_batch.argtypes = [byte_ptr, byte_ptr, byte_ptr, size]
+    lib.kem_max_batch_size.restype = size
+    lib.tuned_kernel_count.restype = size
+    lib.tune_launch_profile.argtypes = [size]
+    lib.tuned_kernel_name.argtypes = [size]
+    lib.tuned_kernel_name.restype = ctypes.c_char_p
+    lib.tuned_kernel_threads.argtypes = [size]
+    lib.tuned_kernel_threads.restype = size
+    lib.kem_apply_launch_profile.argtypes = [ctypes.POINTER(size), size]
+    lib.kem_keypair_batch.argtypes = [byte_ptr, size, byte_ptr, size, size]
+    lib.encapsulate_batch.argtypes = [byte_ptr, size, byte_ptr, size, byte_ptr, size, size]
+    lib.decapsulate_batch.argtypes = [byte_ptr, size, byte_ptr, size, byte_ptr, size, size]
 
-    maximum = lib.pqcuda_kyber1024_max_batch_size()
+    maximum = lib.kem_max_batch_size()
     if any(batch < 1 or batch > maximum for batch in args.batches):
         parser.error(f'batch must be between 1 and {maximum}')
-    count = lib.pqcuda_kyber1024_tuned_kernel_count()
+    count = lib.tuned_kernel_count()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fields = ['batch', 'grid', 'block', 'warmups', 'samples',
               'median_total_ms', 'key_exchanges_per_second',
@@ -45,11 +45,11 @@ def main():
         writer = csv.DictWriter(output, fieldnames=fields)
         writer.writeheader()
         for batch in args.batches:
-            if lib.pqcuda_kyber1024_tune_launch_profile(batch):
+            if lib.tune_launch_profile(batch):
                 raise RuntimeError(f'launch tuning failed for batch={batch}')
-            tuned = [lib.pqcuda_kyber1024_tuned_kernel_threads(i) for i in range(count)]
+            tuned = [lib.tuned_kernel_threads(i) for i in range(count)]
             profile_text = ';'.join(
-                f'{lib.pqcuda_kyber1024_tuned_kernel_name(i).decode()}={tuned[i]}'
+                f'{lib.tuned_kernel_name(i).decode()}={tuned[i]}'
                 for i in range(count))
             pk = (ctypes.c_uint8 * (1568 * batch))()
             sk = (ctypes.c_uint8 * (3168 * batch))()
@@ -58,26 +58,27 @@ def main():
             recovered = (ctypes.c_uint8 * (32 * batch))()
 
             def call(name, *values):
-                if getattr(lib, name)(*values):
+                sized = [value for array in values[:-1] for value in (array, len(array))] + [values[-1]]
+                if getattr(lib, name)(*sized):
                     raise RuntimeError(f'{name} failed for batch={batch}')
 
             # Prepare valid inputs and warm up the complete sequence.
-            call('pqcuda_kyber1024_keypair_batch', pk, sk, batch)
-            call('pqcuda_kyber1024_encapsulate_batch', ct, ss, pk, batch)
-            call('pqcuda_kyber1024_decapsulate_batch', recovered, ct, sk, batch)
+            call('kem_keypair_batch', pk, sk, batch)
+            call('encapsulate_batch', ct, ss, pk, batch)
+            call('decapsulate_batch', recovered, ct, sk, batch)
             if bytes(ss) != bytes(recovered):
                 raise RuntimeError('shared-secret mismatch during preparation')
             for _ in range(3):
-                call('pqcuda_kyber1024_keypair_batch', pk, sk, batch)
-                call('pqcuda_kyber1024_encapsulate_batch', ct, ss, pk, batch)
-                call('pqcuda_kyber1024_decapsulate_batch', recovered, ct, sk, batch)
+                call('kem_keypair_batch', pk, sk, batch)
+                call('encapsulate_batch', ct, ss, pk, batch)
+                call('decapsulate_batch', recovered, ct, sk, batch)
 
             timings = []
             for _ in range(10):
                 start = perf_counter_ns()
-                call('pqcuda_kyber1024_keypair_batch', pk, sk, batch)
-                call('pqcuda_kyber1024_encapsulate_batch', ct, ss, pk, batch)
-                call('pqcuda_kyber1024_decapsulate_batch', recovered, ct, sk, batch)
+                call('kem_keypair_batch', pk, sk, batch)
+                call('encapsulate_batch', ct, ss, pk, batch)
+                call('decapsulate_batch', recovered, ct, sk, batch)
                 timings.append((perf_counter_ns() - start) / 1e6)
                 if bytes(ss) != bytes(recovered):
                     raise RuntimeError('shared-secret mismatch')

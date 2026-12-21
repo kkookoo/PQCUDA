@@ -12,7 +12,7 @@ def main():
     parser.add_argument('--results', type=Path, default=Path(__file__).resolve().parents[1] / 'results')
     args = parser.parse_args()
     root = args.results
-    with (root / 'kyber_operation_throughput.csv').open() as f:
+    with (root / 'mlkem1024_operation_throughput.csv').open() as f:
         rows = list(csv.DictReader(f))
     if not rows:
         raise ValueError('No operation measurements found')
@@ -51,7 +51,7 @@ def main():
             handles = [plt.Line2D([], [], color=colors[b], marker='o', label=str(b)) for b in blocks]
             fig.legend(handles=handles, title='Threads per block (same for all kernels)', loc='upper center', bbox_to_anchor=(.5, .89), ncol=len(blocks), frameon=False)
         fig.tight_layout(rect=(0, 0, 1, .89 if fixed else .77))
-        names = [f'kyber_block_grid_{maximum}', 'kyber_overview'] if fixed else ['kyber_grid_sweep']
+        names = [f'mlkem1024_block_grid_{maximum}', 'mlkem1024_overview'] if fixed else ['mlkem1024_grid_sweep']
         for name in names:
             for extension in ('png', 'pdf'):
                 fig.savefig(root / f'{name}.{extension}', dpi=160)

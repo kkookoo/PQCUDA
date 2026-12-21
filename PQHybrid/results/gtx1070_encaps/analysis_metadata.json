@@ -1,0 +1,42 @@
+{
+  "library": "/home/junekoo/PQCUDA/PQHybrid/results/gtx1070_encaps/libpqcuda_analysis.so",
+  "profile": "/home/junekoo/PQCUDA/PQHybrid/build-cuda126/pqcuda_kyber_1024_op2.profile",
+  "batches": [
+    1024,
+    4096,
+    8192,
+    16384,
+    18240,
+    19680,
+    24576,
+    32768
+  ],
+  "repeats": 5,
+  "samples": 5,
+  "warmups": 3,
+  "order_seed": 1070,
+  "scope": "synchronous full batch API; excludes external buffers, key generation, validation, file IO",
+  "launch": {
+    "keypair_seed_n": 32,
+    "gen_matrix_n": 64,
+    "poly_getnoise": 64,
+    "polyvec_ntt_n": 192,
+    "polyvec_pointwise_acc_n": 192,
+    "poly_frommont_n": 128,
+    "polyvec_add_n": 512,
+    "polyvec_reduce_n": 128,
+    "pack_sk_n": 16,
+    "pack_pk_n": 16,
+    "unpack_pk_n": 16,
+    "poly_frommsg_n": 128,
+    "polyvec_invntt_n": 192,
+    "poly_invntt_n": 128,
+    "poly_add_n": 192,
+    "poly_reduce_n": 192,
+    "pack_ciphertext_n": 16,
+    "unpack_ciphertext_n": 16,
+    "unpack_sk_n": 16,
+    "poly_sub_n": 192,
+    "poly_tomsg_n": 192
+  }
+}

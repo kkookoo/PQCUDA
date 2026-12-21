@@ -42,6 +42,15 @@ static void print_hex(const char *label, const uint8_t *data, size_t size) {
     putchar('\n');
 }
 
+static void secure_clear(void *memory, size_t bytes) {
+    volatile uint8_t *p = (volatile uint8_t *)memory;
+    if (p) while (bytes--) *p++ = 0;
+}
+static void secure_free(void *memory, size_t bytes) {
+    secure_clear(memory, bytes);
+    free(memory);
+}
+
 static int write_hex_batch_file(const char *path, const uint8_t *data,
                                 size_t item_size, size_t batch) {
     size_t item, i;
@@ -139,7 +148,7 @@ static int read_hex(const char *label, size_t size, uint8_t **out) {
         int lo = hex_value(hex[2 * i + 1]);
         if (hi < 0 || lo < 0) {
             fprintf(stderr, "hex가 아닌 문자가 포함되어 있습니다.\n");
-            free(*out);
+            secure_free(*out, size);
             *out = NULL;
             goto done;
         }
@@ -151,8 +160,8 @@ static int read_hex(const char *label, size_t size, uint8_t **out) {
 invalid_length:
     fprintf(stderr, "입력 길이가 올바르지 않습니다.\n");
 done:
-    free(hex);
-    free(line);
+    secure_free(hex, expected + 3);
+    secure_free(line, line_capacity);
     return ok;
 }
 
@@ -188,7 +197,7 @@ static int read_batch_size(size_t maximum, size_t *batch) {
 
 static void profile_path(char *path, size_t capacity, int algorithm, int mode, int op) {
     snprintf(path, capacity, "pqcuda_%s_%d_op%d.profile",
-             algorithm == 1 ? "kyber" : "dilithium", mode, op);
+             algorithm == 1 ? "mlkem_fips203" : "mldsa_fips204", mode, op);
 }
 
 static int save_benchmark_profile(int algorithm, int mode, int op, size_t batch,
@@ -212,8 +221,8 @@ static int read_execution_batch(int algorithm, int mode, int op, size_t maximum,
                                  size_t *batch) {
     char path[128];
     pqcuda_benchmark_profile profile;
-    size_t count = algorithm == 1 ? pqcuda_kyber1024_tuned_kernel_count() :
-        (op == 2 ? pqcuda_dilithium_tuned_stage_count((pqcuda_dilithium_mode)mode) : 0);
+    size_t count = algorithm == 1 ? tuned_kernel_count() :
+        (op == 2 ? tuned_stage_count((signature_mode)mode) : 0);
     int choice;
     puts("실행 설정: 1. Batch 직접 입력  2. 저장된 benchmark 최적 설정 사용");
     choice = read_choice("선택: ");
@@ -224,9 +233,9 @@ static int read_execution_batch(int algorithm, int mode, int op, size_t maximum,
         fprintf(stderr, "저장된 설정을 읽을 수 없습니다. 해당 작업의 benchmark를 먼저 실행하세요: %s\n", path);
         return 0;
     }
-    if ((algorithm == 1 && pqcuda_kyber1024_apply_launch_profile(profile.values, count) != 0) ||
-        (algorithm == 2 && op == 2 && pqcuda_dilithium_apply_launch_profile(
-            (pqcuda_dilithium_mode)mode, profile.values, count) != 0)) {
+    if ((algorithm == 1 && kem_apply_launch_profile(profile.values, count) != 0) ||
+        (algorithm == 2 && op == 2 && apply_launch_profile(
+            (signature_mode)mode, profile.values, count) != 0)) {
         fprintf(stderr, "저장된 커널 설정을 적용할 수 없습니다. benchmark를 다시 실행하세요.\n");
         return 0;
     }
@@ -302,7 +311,7 @@ static size_t print_auto_benchmark_results(const char *algorithm, const char *na
     return best;
 }
 
-static int run_kyber_benchmark(void) {
+static int run_mlkem_benchmark(void) {
     static const char *names[] = {"", "keypair", "encap", "decap"};
     uint8_t *pk = NULL;
     uint8_t *sk = NULL;
@@ -313,12 +322,12 @@ static int run_kyber_benchmark(void) {
     size_t blocks[MAX_WORKLOADS][MAX_KERNELS];
     size_t workloads[MAX_WORKLOADS];
     size_t count, candidate, completed = 0, best = 0, kernel;
-    size_t kernel_count = pqcuda_kyber1024_tuned_kernel_count();
+    size_t kernel_count = tuned_kernel_count();
     double maximum_throughput = 0.0, best_total_ms = 0.0;
     double samples[PQCUDA_BENCHMARK_SAMPLE_RUNS];
-    const size_t maximum_batch = pqcuda_kyber1024_max_batch_size();
+    const size_t maximum_batch = kem_max_batch_size();
     size_t sample_count = 0;
-    size_t batch;
+    size_t batch = 0;
     int run;
     int selected;
     int return_code = 1;
@@ -337,25 +346,25 @@ static int run_kyber_benchmark(void) {
     for (candidate = 0; candidate < count; ++candidate) {
         batch = workloads[candidate];
         sample_count = 0;
-        pk = (uint8_t *)malloc(batch * PQCUDA_KYBER1024_PUBLIC_KEY_BYTES);
-        sk = (uint8_t *)malloc(batch * PQCUDA_KYBER1024_SECRET_KEY_BYTES);
-        ct = (uint8_t *)malloc(batch * PQCUDA_KYBER1024_CIPHERTEXT_BYTES);
-        ss = (uint8_t *)malloc(batch * PQCUDA_KYBER1024_SHARED_SECRET_BYTES);
+        pk = (uint8_t *)malloc(batch * PQCUDA_MLKEM1024_PUBLIC_KEY_BYTES);
+        sk = (uint8_t *)malloc(batch * PQCUDA_MLKEM1024_SECRET_KEY_BYTES);
+        ct = (uint8_t *)malloc(batch * PQCUDA_MLKEM1024_CIPHERTEXT_BYTES);
+        ss = (uint8_t *)malloc(batch * PQCUDA_MLKEM1024_SHARED_SECRET_BYTES);
         if (pk == NULL || sk == NULL || ct == NULL || ss == NULL) {
             fprintf(stderr, "Batch %zu용 호스트 메모리 할당에 실패했습니다.\n",
                     batch);
             goto cleanup;
         }
 
-        printf("\nTuning Kyber1024 kernels for batch=%zu...\n", batch);
+        printf("\nTuning ML-KEM-1024 kernels for batch=%zu...\n", batch);
         fflush(stdout);
-        if (pqcuda_kyber1024_tune_launch_profile(batch) != 0) goto cleanup;
+        if (tune_launch_profile(batch) != 0) goto cleanup;
 
         if (selected != 1 &&
-            pqcuda_kyber1024_keypair_batch(pk, sk, batch) != 0)
+            kem_keypair_batch(pk, (batch) * 1568u, sk, (batch) * 3168u, batch) != 0)
             goto cleanup;
         if (selected == 3 &&
-            pqcuda_kyber1024_encapsulate_batch(ct, ss, pk, batch) != 0)
+            encapsulate_batch(ct, (batch) * 1568u, ss, (batch) * 32u, pk, (batch) * 1568u, batch) != 0)
             goto cleanup;
 
         for (run = 0;
@@ -365,14 +374,11 @@ static int run_kyber_benchmark(void) {
             int call_result = 0;
             if (!pqcuda_monotonic_now(&start)) goto cleanup;
             if (selected == 1)
-                call_result = pqcuda_kyber1024_keypair_batch(
-                    pk, sk, batch);
+                call_result = kem_keypair_batch(pk, (batch) * 1568u, sk, (batch) * 3168u, batch);
             else if (selected == 2)
-                call_result = pqcuda_kyber1024_encapsulate_batch(
-                    ct, ss, pk, batch);
+                call_result = encapsulate_batch(ct, (batch) * 1568u, ss, (batch) * 32u, pk, (batch) * 1568u, batch);
             else
-                call_result = pqcuda_kyber1024_decapsulate_batch(
-                    ss, ct, sk, batch);
+                call_result = decapsulate_batch(ss, (batch) * 32u, ct, (batch) * 1568u, sk, (batch) * 3168u, batch);
             if (!pqcuda_monotonic_now(&end)) goto cleanup;
             if (call_result != 0) goto cleanup;
             if (run >= PQCUDA_BENCHMARK_WARMUP_RUNS) {
@@ -384,7 +390,7 @@ static int run_kyber_benchmark(void) {
         results[completed].batch = batch;
         results[completed].stats = summarize(samples, sample_count, batch);
         for (kernel = 0; kernel < kernel_count; ++kernel)
-            blocks[completed][kernel] = pqcuda_kyber1024_tuned_kernel_threads(kernel);
+            blocks[completed][kernel] = tuned_kernel_threads(kernel);
         if (results[completed].stats.throughput > maximum_throughput)
             maximum_throughput = results[completed].stats.throughput;
         printf("Work items=%zu: total=%.6f ms, throughput=%.3f ops/s\n", batch,
@@ -392,7 +398,7 @@ static int run_kyber_benchmark(void) {
                results[completed].stats.throughput);
         fflush(stdout);
         ++completed;
-        free(pk); free(sk); free(ct); free(ss);
+        free(pk); secure_free(sk, batch * PQCUDA_MLKEM1024_SECRET_KEY_BYTES); free(ct); secure_free(ss, batch * PQCUDA_MLKEM1024_SHARED_SECRET_BYTES);
         pk = NULL; sk = NULL; ct = NULL; ss = NULL;
     }
     printf("\nML-KEM %s automatic search results\n", names[selected]);
@@ -417,20 +423,20 @@ static int run_kyber_benchmark(void) {
     for (kernel = 0; kernel < kernel_count; ++kernel) {
         size_t block = blocks[best][kernel];
         printf("  %-30s grid=%zu, block=%zu\n",
-               pqcuda_kyber1024_tuned_kernel_name(kernel),
+               tuned_kernel_name(kernel),
                (batch + block - 1) / block, block);
     }
     puts("Profile lists all CPA pipeline kernels; each operation launches its own subset.");
-    if (pqcuda_kyber1024_apply_launch_profile(blocks[best], kernel_count) != 0 ||
+    if (kem_apply_launch_profile(blocks[best], kernel_count) != 0 ||
         !save_benchmark_profile(1, 1024, selected, batch, blocks[best], kernel_count)) goto cleanup;
     return_code = 0;
 
 cleanup:
     if (return_code != 0) fprintf(stderr, "Automatic benchmark failed at work items=%zu; no recommendation produced.\n", batch);
     free(pk);
-    free(sk);
+    secure_free(sk, batch * PQCUDA_MLKEM1024_SECRET_KEY_BYTES);
     free(ct);
-    free(ss);
+    secure_free(ss, batch * PQCUDA_MLKEM1024_SHARED_SECRET_BYTES);
     return return_code;
 }
 
@@ -444,27 +450,27 @@ static int run_dilithium_benchmark(void) {
     size_t workloads[MAX_WORKLOADS];
     size_t count, candidate, best, stage_count;
     size_t pk_item_size, sk_item_size, sig_item_size;
-    size_t pk_size, sk_size, sig_size, batch = 0;
+    size_t pk_size, sk_size = 0, sig_size, batch = 0;
     uint8_t *pk = NULL, *sk = NULL, *sig = NULL, *messages = NULL;
     size_t sig_length = 0, i;
     double samples[PQCUDA_BENCHMARK_SAMPLE_RUNS];
     int run, selected, operation, return_code = 1;
-    pqcuda_dilithium_mode mode;
+    signature_mode mode;
     char algorithm_name[32];
 
-    printf("\nML-DSA mode를 선택하세요.\n  2. Dilithium-2\n"
-           "  3. Dilithium-3\n  5. Dilithium-5\n");
+    printf("\nML-DSA mode를 선택하세요.\n  44. ML-DSA-44\n"
+           "  65. ML-DSA-65\n  87. ML-DSA-87\n");
     selected = read_choice("선택: ");
-    if (selected != 2 && selected != 3 && selected != 5) return 2;
-    mode = (pqcuda_dilithium_mode)selected;
+    if (selected != 44 && selected != 65 && selected != 87) return 2;
+    mode = (signature_mode)selected;
     printf("\nBenchmark 작업을 선택하세요.\n"
            "  1. keypair\n  2. sign\n  3. verify\n");
     operation = read_choice("선택: ");
     if (operation < 1 || operation > 3) return 2;
 
-    count = pqcuda_dilithium_benchmark_workloads(
-        pqcuda_dilithium_max_batch_size(), workloads, MAX_WORKLOADS);
-    stage_count = pqcuda_dilithium_tuned_stage_count(mode);
+    count = benchmark_workloads(
+        max_batch_size(), workloads, MAX_WORKLOADS);
+    stage_count = tuned_stage_count(mode);
     if (!count || !stage_count || stage_count > MAX_STAGES) return 1;
     puts("Automatic search: SM-aligned batch steps (~1000-2000 items) and supported kernel variants.");
     puts("Recommendation: lowest total latency at >=95% of measured peak throughput.");
@@ -474,9 +480,9 @@ static int run_dilithium_benchmark(void) {
     else
         puts("Keypair/verify use block=(32,1), grid=work items; no sign-variant tuning is needed.");
 
-    pk_item_size = pqcuda_dilithium_public_key_bytes(mode);
-    sk_item_size = pqcuda_dilithium_secret_key_bytes(mode);
-    sig_item_size = pqcuda_dilithium_signature_bytes(mode);
+    pk_item_size = public_key_bytes(mode);
+    sk_item_size = secret_key_bytes(mode);
+    sig_item_size = signature_bytes(mode);
     for (candidate = 0; candidate < count; ++candidate) {
         size_t sample_count = 0;
         batch = workloads[candidate];
@@ -497,15 +503,15 @@ static int run_dilithium_benchmark(void) {
             memcpy(messages + i * sizeof(message_pattern), message_pattern, sizeof(message_pattern));
 
         if (operation == 2) {
-            if (pqcuda_dilithium_tune_sign_kernels(mode, batch) != 0) goto cleanup;
+            if (tune_sign_kernels(mode, batch) != 0) goto cleanup;
             for (i = 0; i < stage_count; ++i)
-                if (pqcuda_dilithium_tuned_launch_config(mode, i, batch,
+                if (tuned_launch_config(mode, i, batch,
                                                        &profiles[candidate][i]) != 0) goto cleanup;
         }
         if (operation != 1 &&
-            pqcuda_dilithium_keypair_batch(mode, pk, pk_size, sk, sk_size, batch) != 0) goto cleanup;
+            keypair_batch(mode, pk, pk_size, sk, sk_size, batch) != 0) goto cleanup;
         if (operation == 3 &&
-            pqcuda_dilithium_sign_batch(mode, sig, sig_size, &sig_length, messages,
+            sign_batch(mode, sig, sig_size, &sig_length, messages,
                 sizeof(message_pattern), sk, sk_size, batch) != 0) goto cleanup;
 
         for (run = 0; run < PQCUDA_BENCHMARK_WARMUP_RUNS + PQCUDA_BENCHMARK_SAMPLE_RUNS; ++run) {
@@ -513,12 +519,12 @@ static int run_dilithium_benchmark(void) {
             int call_result;
             if (!pqcuda_monotonic_now(&start)) goto cleanup;
             if (operation == 1)
-                call_result = pqcuda_dilithium_keypair_batch(mode, pk, pk_size, sk, sk_size, batch);
+                call_result = keypair_batch(mode, pk, pk_size, sk, sk_size, batch);
             else if (operation == 2)
-                call_result = pqcuda_dilithium_sign_batch(mode, sig, sig_size, &sig_length,
+                call_result = sign_batch(mode, sig, sig_size, &sig_length,
                     messages, sizeof(message_pattern), sk, sk_size, batch);
             else
-                call_result = pqcuda_dilithium_verify_batch(mode, sig, sig_length,
+                call_result = verify_batch(mode, sig, sig_length,
                     messages, sizeof(message_pattern), pk, pk_size, batch);
             if (!pqcuda_monotonic_now(&end) || call_result != 0) goto cleanup;
             if (run >= PQCUDA_BENCHMARK_WARMUP_RUNS) {
@@ -529,12 +535,12 @@ static int run_dilithium_benchmark(void) {
         }
         /* Validate the final generated keys/signatures outside the timed region. */
         if (operation == 1 &&
-            pqcuda_dilithium_sign_batch(mode, sig, sig_size, &sig_length, messages,
+            sign_batch(mode, sig, sig_size, &sig_length, messages,
                 sizeof(message_pattern), sk, sk_size, batch) != 0) goto cleanup;
         if (sig_length != sig_item_size ||
-            pqcuda_dilithium_verify_batch(mode, sig, sig_length, messages,
+            verify_batch(mode, sig, sig_length, messages,
                 sizeof(message_pattern), pk, pk_size, batch) != 0) goto cleanup;
-        if (operation == 2 && pqcuda_dilithium_get_launch_profile(
+        if (operation == 2 && get_launch_profile(
                 mode, variants[candidate], stage_count) != 0) goto cleanup;
         results[candidate].batch = batch;
         results[candidate].stats = summarize(samples, sample_count, batch);
@@ -542,7 +548,7 @@ static int run_dilithium_benchmark(void) {
                results[candidate].stats.median_latency_ms * batch,
                results[candidate].stats.throughput);
         fflush(stdout);
-        free(pk); free(sk); free(sig); free(messages);
+        free(pk); secure_free(sk, sk_size); free(sig); free(messages);
         pk = NULL; sk = NULL; sig = NULL; messages = NULL;
     }
     snprintf(algorithm_name, sizeof(algorithm_name), "ML-DSA-%d", selected);
@@ -553,7 +559,7 @@ static int run_dilithium_benchmark(void) {
         for (i = 0; i < stage_count; ++i) {
             const pqcuda_launch_config *config = &profiles[best][i];
             printf("  %-16s %-40s grid=%zu, block=(%zu,%zu)\n",
-                   pqcuda_dilithium_tuned_stage_name(mode, i), config->kernel_name,
+                   tuned_stage_name(mode, i), config->kernel_name,
                    config->grid_x, config->block_x, config->block_y);
         }
         puts("  sig_copy_kernel: grid=copy_count (runtime), block=(96,1).");
@@ -562,7 +568,7 @@ static int run_dilithium_benchmark(void) {
         printf("  %s: grid=%zu, block=(32,1)\n",
                operation == 1 ? "gpu_keypair" : "gpu_verify", batch);
     }
-    if (operation == 2 && pqcuda_dilithium_apply_launch_profile(
+    if (operation == 2 && apply_launch_profile(
             mode, variants[best], stage_count) != 0) goto cleanup;
     if (!save_benchmark_profile(2, selected, operation, batch,
             operation == 2 ? variants[best] : NULL, operation == 2 ? stage_count : 0)) goto cleanup;
@@ -570,15 +576,15 @@ static int run_dilithium_benchmark(void) {
 cleanup:
     if (return_code != 0)
         fprintf(stderr, "Automatic benchmark failed at work items=%zu; no recommendation produced.\n", batch);
-    free(pk); free(sk); free(sig); free(messages);
+    free(pk); secure_free(sk, sk_size); free(sig); free(messages);
     return return_code;
 }
 
-static int run_kyber(void) {
+static int run_mlkem(void) {
     int op, result = 1;
     size_t batch, pk_size, sk_size, ct_size, ss_size;
     uint8_t *pk = NULL, *sk = NULL, *ct = NULL, *ss = NULL;
-    printf("\n보안 레벨을 선택하세요.\n  1. Kyber1024\n");
+    printf("\n보안 레벨을 선택하세요.\n  1. ML-KEM-1024\n");
     if (read_choice("선택: ") != 1) {
         fprintf(stderr, "지원하지 않는 보안 레벨입니다.\n");
         return 2;
@@ -589,23 +595,23 @@ static int run_kyber(void) {
         fprintf(stderr, "지원하지 않는 작업입니다.\n");
         return 2;
     }
-    if (!read_execution_batch(1, 1024, op, pqcuda_kyber1024_max_batch_size(), &batch)) return 2;
-    pk_size = batch * PQCUDA_KYBER1024_PUBLIC_KEY_BYTES;
-    sk_size = batch * PQCUDA_KYBER1024_SECRET_KEY_BYTES;
-    ct_size = batch * PQCUDA_KYBER1024_CIPHERTEXT_BYTES;
-    ss_size = batch * PQCUDA_KYBER1024_SHARED_SECRET_BYTES;
+    if (!read_execution_batch(1, 1024, op, kem_max_batch_size(), &batch)) return 2;
+    pk_size = batch * PQCUDA_MLKEM1024_PUBLIC_KEY_BYTES;
+    sk_size = batch * PQCUDA_MLKEM1024_SECRET_KEY_BYTES;
+    ct_size = batch * PQCUDA_MLKEM1024_CIPHERTEXT_BYTES;
+    ss_size = batch * PQCUDA_MLKEM1024_SHARED_SECRET_BYTES;
 
     if (op == 1) {
         pk = (uint8_t *)malloc(pk_size);
         sk = (uint8_t *)malloc(sk_size);
         if (pk == NULL || sk == NULL) goto done;
-        if (pqcuda_kyber1024_keypair_batch(pk, sk, batch) != 0) goto done;
-        if (!write_hex_batch_file("kyber1024_public_key.hex", pk,
-                                  PQCUDA_KYBER1024_PUBLIC_KEY_BYTES, batch) ||
-            !write_hex_batch_file("kyber1024_private_key.hex", sk,
-                                  PQCUDA_KYBER1024_SECRET_KEY_BYTES, batch)) goto done;
-        printf("Public keys (%zu bytes): kyber1024_public_key.hex\n"
-               "Private keys (%zu bytes): kyber1024_private_key.hex\n",
+        if (kem_keypair_batch(pk, (batch) * 1568u, sk, (batch) * 3168u, batch) != 0) goto done;
+        if (!write_hex_batch_file("mlkem1024_public_key.hex", pk,
+                                  PQCUDA_MLKEM1024_PUBLIC_KEY_BYTES, batch) ||
+            !write_hex_batch_file("mlkem1024_private_key.hex", sk,
+                                  PQCUDA_MLKEM1024_SECRET_KEY_BYTES, batch)) goto done;
+        printf("Public keys (%zu bytes): mlkem1024_public_key.hex\n"
+               "Private keys (%zu bytes): mlkem1024_private_key.hex\n",
                pk_size, sk_size);
     } else if (op == 2) {
         if (!read_hex("Public keys (배치 순서대로)", pk_size, &pk)) {
@@ -615,13 +621,13 @@ static int run_kyber(void) {
         ct = (uint8_t *)malloc(ct_size);
         ss = (uint8_t *)malloc(ss_size);
         if (ct == NULL || ss == NULL) goto done;
-        if (pqcuda_kyber1024_encapsulate_batch(ct, ss, pk, batch) != 0) goto done;
-        if (!write_hex_batch_file("kyber1024_ciphertext.hex", ct,
-                                  PQCUDA_KYBER1024_CIPHERTEXT_BYTES, batch) ||
-            !write_hex_batch_file("kyber1024_shared_key_encap.hex", ss,
-                                  PQCUDA_KYBER1024_SHARED_SECRET_BYTES, batch)) goto done;
-        printf("Ciphertexts (%zu bytes): kyber1024_ciphertext.hex\n"
-               "Shared secrets (%zu bytes): kyber1024_shared_key_encap.hex\n",
+        if (encapsulate_batch(ct, (batch) * 1568u, ss, (batch) * 32u, pk, (batch) * 1568u, batch) != 0) goto done;
+        if (!write_hex_batch_file("mlkem1024_ciphertext.hex", ct,
+                                  PQCUDA_MLKEM1024_CIPHERTEXT_BYTES, batch) ||
+            !write_hex_batch_file("mlkem1024_shared_key_encap.hex", ss,
+                                  PQCUDA_MLKEM1024_SHARED_SECRET_BYTES, batch)) goto done;
+        printf("Ciphertexts (%zu bytes): mlkem1024_ciphertext.hex\n"
+               "Shared secrets (%zu bytes): mlkem1024_shared_key_encap.hex\n",
                ct_size, ss_size);
     } else {
         if (!read_hex("Ciphertexts (배치 순서대로)", ct_size, &ct) ||
@@ -631,60 +637,60 @@ static int run_kyber(void) {
         }
         ss = (uint8_t *)malloc(ss_size);
         if (ss == NULL) goto done;
-        if (pqcuda_kyber1024_decapsulate_batch(ss, ct, sk, batch) != 0) goto done;
-        if (!write_hex_batch_file("kyber1024_shared_key_decap.hex", ss,
-                                  PQCUDA_KYBER1024_SHARED_SECRET_BYTES, batch)) goto done;
+        if (decapsulate_batch(ss, (batch) * 32u, ct, (batch) * 1568u, sk, (batch) * 3168u, batch) != 0) goto done;
+        if (!write_hex_batch_file("mlkem1024_shared_key_decap.hex", ss,
+                                  PQCUDA_MLKEM1024_SHARED_SECRET_BYTES, batch)) goto done;
         if (batch == 1) print_hex("Shared secret", ss, ss_size);
-        printf("Shared secrets (%zu bytes): kyber1024_shared_key_decap.hex\n", ss_size);
+        printf("Shared secrets (%zu bytes): mlkem1024_shared_key_decap.hex\n", ss_size);
     }
     printf("Batch %zu 완료. 각 파일은 항목당 한 줄의 hex 형식입니다.\n", batch);
     result = 0;
 done:
     if (result == 1) fprintf(stderr, "메모리 할당, 알고리즘 실행 또는 결과 파일 저장에 실패했습니다.\n");
-    free(pk); free(sk); free(ct); free(ss);
+    free(pk); secure_free(sk, sk_size); free(ct); secure_free(ss, ss_size);
     return result;
 }
 
 static int run_dilithium(void) {
     int selected, op, result = 1;
-    pqcuda_dilithium_mode mode;
+    signature_mode mode;
     size_t batch, pk_item_size, sk_item_size, sig_item_size;
     size_t pk_size, sk_size, sig_size, message_length = 0, sig_length = 0;
     uint8_t *pk = NULL, *sk = NULL, *sig = NULL, *messages = NULL;
     char public_key_file[256], private_key_file[256], signature_file[256];
     printf("\nML-DSA 보안 레벨(mode)을 선택하세요.\n"
-           "  2. Dilithium-2\n  3. Dilithium-3\n  5. Dilithium-5\n");
+           "  44. ML-DSA-44\n  65. ML-DSA-65\n  87. ML-DSA-87\n");
     selected = read_choice("선택: ");
-    if (selected != 2 && selected != 3 && selected != 5) {
+    if (selected != 44 && selected != 65 && selected != 87) {
         fprintf(stderr, "지원하지 않는 mode입니다.\n");
         return 2;
     }
-    mode = (pqcuda_dilithium_mode)selected;
+    mode = (signature_mode)selected;
     printf("\n작업을 선택하세요.\n  1. keypair\n  2. sign\n  3. verify\n");
     op = read_choice("선택: ");
     if (op < 1 || op > 3) {
         fprintf(stderr, "지원하지 않는 작업입니다.\n");
         return 2;
     }
-    if (!read_execution_batch(2, selected, op, pqcuda_dilithium_max_batch_size(), &batch)) return 2;
-    pk_item_size = pqcuda_dilithium_public_key_bytes(mode);
-    sk_item_size = pqcuda_dilithium_secret_key_bytes(mode);
-    sig_item_size = pqcuda_dilithium_signature_bytes(mode);
+    if (!read_execution_batch(2, selected, op, max_batch_size(), &batch)) return 2;
+    pk_item_size = public_key_bytes(mode);
+    sk_item_size = secret_key_bytes(mode);
+    sig_item_size = signature_bytes(mode);
     pk_size = pk_item_size * batch;
     sk_size = sk_item_size * batch;
     sig_size = sig_item_size * batch;
     snprintf(public_key_file, sizeof(public_key_file),
-             "cudilithium%d_public_key.hex", selected);
+             "mldsa%d_public_key.hex", selected);
     snprintf(private_key_file, sizeof(private_key_file),
-             "cudilithium%d_private_key.hex", selected);
+             "mldsa%d_private_key.hex", selected);
     snprintf(signature_file, sizeof(signature_file),
-             "cudilithium%d_signature.hex", selected);
+             "mldsa%d_signature.hex", selected);
 
     if (op == 1) {
         pk = (uint8_t *)malloc(pk_size);
         sk = (uint8_t *)malloc(sk_size);
         if (pk == NULL || sk == NULL) goto done;
-        if (pqcuda_dilithium_keypair_batch(mode, pk, pk_size, sk, sk_size, batch) != 0) goto done;
+        if (keypair_batch(mode, pk, pk_size, sk, sk_size, batch) != 0) goto done;
         if (!write_hex_batch_file(public_key_file, pk, pk_item_size, batch) ||
             !write_hex_batch_file(private_key_file, sk, sk_item_size, batch)) goto done;
         printf("Public keys (%zu bytes): %s\nPrivate keys (%zu bytes): %s\n",
@@ -697,7 +703,7 @@ static int run_dilithium(void) {
         }
         sig = (uint8_t *)malloc(sig_size);
         if (sig == NULL) goto done;
-        if (pqcuda_dilithium_sign_batch(mode, sig, sig_size, &sig_length,
+        if (sign_batch(mode, sig, sig_size, &sig_length,
                 messages, message_length, sk, sk_size, batch) != 0 ||
             sig_length != sig_item_size) goto done;
         if (!write_hex_batch_file(signature_file, sig, sig_item_size, batch)) goto done;
@@ -709,7 +715,7 @@ static int run_dilithium(void) {
             result = 2;
             goto done;
         }
-        result = pqcuda_dilithium_verify_batch(mode, sig, sig_item_size,
+        result = verify_batch(mode, sig, sig_item_size,
                     messages, message_length, pk, pk_size, batch) == 0 ? 0 : 1;
         printf("Batch %zu: %s\n", batch,
                result == 0 ? "All signatures: VALID" : "Signature verification: INVALID or failed");
@@ -720,16 +726,16 @@ static int run_dilithium(void) {
     result = 0;
 done:
     if (result == 1) fprintf(stderr, "메모리 할당, 알고리즘 실행 또는 결과 파일 저장에 실패했습니다.\n");
-    free(messages); free(pk); free(sk); free(sig);
+    free(messages); free(pk); secure_free(sk, sk_size); free(sig);
     return result;
 }
 
 static int run_benchmark(void) {
     int choice;
     printf("\nBenchmark 알고리즘을 선택하세요.\n"
-           "  1. ML-KEM (Kyber1024)\n  2. ML-DSA (cuDilithium)\n");
+           "  1. ML-KEM-1024 (FIPS 203)\n  2. ML-DSA (cuDilithium)\n");
     choice = read_choice("선택: ");
-    if (choice == 1) return run_kyber_benchmark();
+    if (choice == 1) return run_mlkem_benchmark();
     if (choice == 2) return run_dilithium_benchmark();
     fprintf(stderr, "지원하지 않는 알고리즘입니다.\n");
     return 2;
@@ -751,9 +757,9 @@ int main(int argc, char **argv) {
     if (algorithm == 1) {
         int selected;
         printf("\n알고리즘을 선택하세요.\n"
-               "  1. ML-KEM (Kyber1024)\n  2. ML-DSA (cuDilithium)\n");
+               "  1. ML-KEM-1024 (FIPS 203)\n  2. ML-DSA (cuDilithium)\n");
         selected = read_choice("선택: ");
-        if (selected == 1) return run_kyber();
+        if (selected == 1) return run_mlkem();
         if (selected == 2) return run_dilithium();
     }
     if (algorithm == 2) return run_benchmark();

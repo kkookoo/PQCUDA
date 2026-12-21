@@ -19,25 +19,16 @@
 #include "fips202/fips202.cuh"
 #include "ntt.cuh"
 #include "params.h"
+#include "sampling.cuh"
 #include "poly.cuh"
 #include "reduce.cuh"
 #include "rounding.cuh"
 
-#define POLY_UNIFORM_NBLOCKS ((768 + SHAKE128_RATE - 1) / SHAKE128_RATE)
-
 #define POLY_UNIFORM_GAMMA1_NBLOCKS ((POLYZ_PACKEDBYTES + SHAKE256_RATE - 1) / SHAKE256_RATE)
-
-#if ETA == 2
-#define POLY_UNIFORM_ETA_NBLOCKS ((136 + SHAKE256_RATE - 1) / SHAKE256_RATE + 1)
-#define POLY_UNIFORM_ETA_BUFLEN (POLY_UNIFORM_ETA_NBLOCKS * SHAKE256_RATE)
-#elif ETA == 4
-#define POLY_UNIFORM_ETA_NBLOCKS ((227 + SHAKE256_RATE - 1) / SHAKE256_RATE + 1)
-#define POLY_UNIFORM_ETA_BUFLEN (POLY_UNIFORM_ETA_NBLOCKS * SHAKE256_RATE)
-#endif
 
 __global__ void polyvec_matrix_expand_kernel(int32_t *g_mat, const uint8_t *g_rho, size_t mem_pool_pitch) {
     __shared__ uint8_t s_rho[SEEDBYTES];
-    __shared__ uint8_t s_buf[POLY_UNIFORM_NBLOCKS * SHAKE128_RATE];
+    __shared__ __align__(8) uint8_t s_buf[SHAKE128_RATE];
 
     s_rho[threadIdx.x] = g_rho[blockIdx.x * mem_pool_pitch + threadIdx.x];
 
@@ -49,55 +40,15 @@ __global__ void polyvec_matrix_expand_kernel(int32_t *g_mat, const uint8_t *g_rh
                 s_buf[SEEDBYTES + 1] = i;
             }
             __syncwarp();
-            shake<SHAKE128_RATE, 0x1f>(s_buf, POLY_UNIFORM_NBLOCKS, s_buf, SEEDBYTES + 2);
-            __syncwarp();
-
-            size_t ctr = 0;
             auto g_poly = g_mat + blockIdx.x * mem_pool_pitch / sizeof(int32_t) + i * DILITHIUM_L * DILITHIUM_N + j * DILITHIUM_N;
-            for (size_t round = 0; round < 8; round++) {
-                size_t s_buf_offset = round * 32 * 3 + threadIdx.x * 3;
-                uint8_t t0 = s_buf[s_buf_offset + 0];
-                uint8_t t1 = s_buf[s_buf_offset + 1];
-                uint8_t t2 = s_buf[s_buf_offset + 2] & 0x7F;
-                uint32_t t = t0 | (t1 << 8) | (t2 << 16);
-
-                int good = (static_cast<int32_t>(t - DILITHIUM_Q) >> 31) & 1;
-
-                unsigned int good_mask = __ballot_sync(0xFFFFFFFF, good);
-                if (good_mask == 0xFFFFFFFF) {
-                    g_poly[ctr + threadIdx.x] = t;
-                    ctr += 32;
-                } else {
-                    good_mask <<= 31 - threadIdx.x;
-                    unsigned int ctr_offset = __popc(good_mask);
-                    if (ctr + ctr_offset <= DILITHIUM_N && good) {
-                        g_poly[ctr + ctr_offset - 1] = t;
-                    }
-                    ctr += __shfl_sync(0xFFFFFFFF, ctr_offset, 31);
-                }
-            }
-            if (ctr < DILITHIUM_N) {
-                size_t s_buf_offset = 8 * 32 * 3 + threadIdx.x * 3;
-                uint8_t t0 = s_buf[s_buf_offset + 0];
-                uint8_t t1 = s_buf[s_buf_offset + 1];
-                uint8_t t2 = s_buf[s_buf_offset + 2] & 0x7F;
-                uint32_t t = t0 | (t1 << 8) | (t2 << 16);
-
-                int good = (static_cast<int32_t>(t - DILITHIUM_Q) >> 31) & 1;
-                unsigned int good_mask = __ballot_sync(0xFFFFFFFF, good);
-                good_mask <<= 31 - threadIdx.x;
-                unsigned int ctr_offset = __popc(good_mask);
-                if (ctr + ctr_offset <= DILITHIUM_N && good) {
-                    g_poly[ctr + ctr_offset - 1] = t;
-                }
-            }
+            sample_poly<true>(g_poly, s_buf, s_buf);
         }
     }
 }
 
 __global__ void polyvec_matrix_expand_opt_kernel(int32_t *g_mat, const uint8_t *g_rho, size_t mem_pool_pitch, size_t n_inputs) {
     __shared__ uint8_t s_rho[4][SEEDBYTES];
-    __shared__ uint8_t s_buf[4][POLY_UNIFORM_NBLOCKS * SHAKE128_RATE];
+    __shared__ __align__(8) uint8_t s_buf[4][SHAKE128_RATE];
 
     const unsigned input_id = blockIdx.x * blockDim.y + threadIdx.y;
 
@@ -115,48 +66,8 @@ __global__ void polyvec_matrix_expand_opt_kernel(int32_t *g_mat, const uint8_t *
                     s_buf_y[SEEDBYTES + 1] = i;
                 }
                 __syncwarp();
-                shake<SHAKE128_RATE, 0x1f>(s_buf_y, POLY_UNIFORM_NBLOCKS, s_buf_y, SEEDBYTES + 2);
-                __syncwarp();
-
-                size_t ctr = 0;
                 auto g_poly = g_mat + input_id * mem_pool_pitch / sizeof(int32_t) + i * DILITHIUM_L * DILITHIUM_N + j * DILITHIUM_N;
-                for (size_t round = 0; round < 8; round++) {
-                    size_t s_buf_offset = round * 32 * 3 + threadIdx.x * 3;
-                    uint8_t t0 = s_buf_y[s_buf_offset + 0];
-                    uint8_t t1 = s_buf_y[s_buf_offset + 1];
-                    uint8_t t2 = s_buf_y[s_buf_offset + 2] & 0x7F;
-                    uint32_t t = t0 | (t1 << 8) | (t2 << 16);
-
-                    int good = (static_cast<int32_t>(t - DILITHIUM_Q) >> 31) & 1;
-
-                    unsigned int good_mask = __ballot_sync(0xFFFFFFFF, good);
-                    if (good_mask == 0xFFFFFFFF) {
-                        g_poly[ctr + threadIdx.x] = t;
-                        ctr += 32;
-                    } else {
-                        good_mask <<= 31 - threadIdx.x;
-                        unsigned int ctr_offset = __popc(good_mask);
-                        if (ctr + ctr_offset <= DILITHIUM_N && good) {
-                            g_poly[ctr + ctr_offset - 1] = t;
-                        }
-                        ctr += __shfl_sync(0xFFFFFFFF, ctr_offset, 31);
-                    }
-                }
-                if (ctr < DILITHIUM_N) {
-                    size_t s_buf_offset = 8 * 32 * 3 + threadIdx.x * 3;
-                    uint8_t t0 = s_buf_y[s_buf_offset + 0];
-                    uint8_t t1 = s_buf_y[s_buf_offset + 1];
-                    uint8_t t2 = s_buf_y[s_buf_offset + 2] & 0x7F;
-                    uint32_t t = t0 | (t1 << 8) | (t2 << 16);
-
-                    int good = (static_cast<int32_t>(t - DILITHIUM_Q) >> 31) & 1;
-                    unsigned int good_mask = __ballot_sync(0xFFFFFFFF, good);
-                    good_mask <<= 31 - threadIdx.x;
-                    unsigned int ctr_offset = __popc(good_mask);
-                    if (ctr + ctr_offset <= DILITHIUM_N && good) {
-                        g_poly[ctr + ctr_offset - 1] = t;
-                    }
-                }
+                sample_poly<true>(g_poly, s_buf_y, s_buf_y);
             }
         }
     }
@@ -407,7 +318,7 @@ __global__ void compute_y_kernel(int32_t *g_y,
                                  const uint8_t *g_rhoprime,
                                  const uint32_t *g_exec_lut, size_t sign_mem_pool_pitch, size_t temp_mem_pool_pitch) {
     __shared__ uint8_t s_in_buf[CRHBYTES + 2 + 6];// pad 6 to align 8 bytes
-    __shared__ uint8_t s_buf[POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE];
+    __shared__ __align__(8) uint8_t s_buf[POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE];
 
     uint32_t exec_info = g_exec_lut[blockIdx.x];
     uint16_t nonce = exec_info & 0xFFFF;
@@ -464,7 +375,7 @@ __global__ void compute_y_opt_kernel(int32_t *g_y,
                                      const uint8_t *g_rhoprime,
                                      const uint32_t *g_exec_lut, size_t sign_mem_pool_pitch, size_t temp_mem_pool_pitch, size_t n_inputs) {
     __shared__ uint8_t s_in_buf[4][CRHBYTES + 2 + 6];// pad 6 to align 8 bytes
-    __shared__ uint8_t s_buf[4][POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE];
+    __shared__ __align__(8) uint8_t s_buf[4][POLY_UNIFORM_GAMMA1_NBLOCKS * SHAKE256_RATE];
 
     const unsigned input_id = blockIdx.x * blockDim.y + threadIdx.y;
 
@@ -688,7 +599,7 @@ __global__ void compute_cp_kernel(int32_t *g_cp, uint8_t *g_mu,
                                   uint8_t *g_seed,
                                   const uint8_t *g_ori_mu,
                                   const uint32_t *g_exec_lut, size_t sign_mem_pool_pitch, size_t temp_mem_pool_pitch) {
-    __shared__ uint8_t s_buf2[SHAKE256_RATE];
+    __shared__ __align__(8) uint8_t s_buf2[SHAKE256_RATE];
     __shared__ int32_t s_tmp[DILITHIUM_N + 32];
 
     size_t sign_idx_offset = (g_exec_lut[blockIdx.x] >> 16) * sign_mem_pool_pitch;
@@ -705,30 +616,10 @@ __global__ void compute_cp_kernel(int32_t *g_cp, uint8_t *g_mu,
     __syncwarp();
 
     // write to seed in sig
-    g_seed[temp_idx_offset + threadIdx.x] = s_buf2[threadIdx.x];
-
-    // poly_challenge(&cp, sig);
-    shake<SHAKE256_RATE, 0x1f>(s_buf2, 1, s_buf2, SEEDBYTES);
+    for (unsigned i = threadIdx.x; i < CTILDEBYTES; i += 32)
+        g_seed[temp_idx_offset + i] = s_buf2[i];
     __syncwarp();
-    for (size_t i = 0; i < 8; i++) {
-        s_tmp[i * 32 + threadIdx.x] = 0;
-    }
-    __syncwarp();
-    if (threadIdx.x == 0) {
-        uint64_t signs = reinterpret_cast<uint64_t *>(s_buf2)[0];
-        size_t b;
-        size_t pos = 8;
-        for (size_t i = DILITHIUM_N - TAU; i < DILITHIUM_N; ++i) {
-            do {
-                b = s_buf2[pos++];
-            } while (b > i);
-
-            s_tmp[i] = s_tmp[b];
-            s_tmp[b] = 1 - 2 * (signs & 1);
-            signs >>= 1;
-        }
-    }
-    __syncwarp();
+    sample_ball(s_tmp, s_buf2, s_buf2);
     for (size_t i = 0; i < 8; i++) {
         g_cp[temp_idx_offset / sizeof(int32_t) + i * 32 + threadIdx.x] = s_tmp[i * 32 + threadIdx.x];
     }
@@ -738,7 +629,7 @@ __global__ void compute_cp_opt_kernel(int32_t *g_cp, uint8_t *g_mu,
                                       uint8_t *g_seed,
                                       const uint8_t *g_ori_mu,
                                       const uint32_t *g_exec_lut, size_t sign_mem_pool_pitch, size_t temp_mem_pool_pitch, size_t n_inputs) {
-    __shared__ uint8_t s_buf2[4][SHAKE256_RATE];
+    __shared__ __align__(8) uint8_t s_buf2[4][SHAKE256_RATE];
     __shared__ int32_t s_tmp[4][DILITHIUM_N + 32];
 
     const unsigned input_id = blockIdx.x * blockDim.y + threadIdx.y;
@@ -762,30 +653,10 @@ __global__ void compute_cp_opt_kernel(int32_t *g_cp, uint8_t *g_mu,
         __syncwarp();
 
         // write to seed in sig
-        g_seed[temp_idx_offset + threadIdx.x] = s_buf2_y[threadIdx.x];
-
-        // poly_challenge(&cp, sig);
-        shake<SHAKE256_RATE, 0x1f>(s_buf2_y, 1, s_buf2_y, SEEDBYTES);
+        for (unsigned i = threadIdx.x; i < CTILDEBYTES; i += 32)
+            g_seed[temp_idx_offset + i] = s_buf2_y[i];
         __syncwarp();
-        for (size_t i = 0; i < 8; i++) {
-            s_tmp_y[i * 32 + threadIdx.x] = 0;
-        }
-        __syncwarp();
-        if (threadIdx.x == 0) {
-            uint64_t signs = reinterpret_cast<uint64_t *>(s_buf2_y)[0];
-            size_t pos = 8;
-            size_t b;
-            for (size_t i = DILITHIUM_N - TAU; i < DILITHIUM_N; ++i) {
-                do {
-                    b = s_buf2_y[pos++];
-                } while (b > i);
-
-                s_tmp_y[i] = s_tmp_y[b];
-                s_tmp_y[b] = 1 - 2 * (signs & 1);
-                signs >>= 1;
-            }
-        }
-        __syncwarp();
+        sample_ball(s_tmp_y, s_buf2_y, s_buf2_y);
         for (size_t i = 0; i < 8; i++) {
             g_cp[temp_idx_offset / sizeof(int32_t) + i * 32 + threadIdx.x] = s_tmp_y[i * 32 + threadIdx.x];
         }

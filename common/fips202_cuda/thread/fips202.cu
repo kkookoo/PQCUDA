@@ -15,6 +15,11 @@
 
 #include "fips202.cuh"
 
+__device__ static void fips202_clear(void *memory, size_t bytes) {
+    volatile unsigned char *p = static_cast<volatile unsigned char *>(memory);
+    while (bytes--) *p++ = 0;
+}
+
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 
 #define NROUNDS 24
@@ -493,6 +498,7 @@ __device__  void keccak_absorb(uint64_t* s,
 		s[i] ^= load64(t + 8 * i);	
 
 
+    fips202_clear(t, sizeof(t));
 	//free(t);
 }
 
@@ -600,6 +606,8 @@ __device__ void shake256(
 	}
 
 	
+    fips202_clear(s, sizeof(s));
+    fips202_clear(t, sizeof(t));
 }
 
 /*************************************************
@@ -628,6 +636,8 @@ __device__ void sha3_256(
 	{
 		output[i] = t[i];
 	}	
+    fips202_clear(s, sizeof(s));
+    fips202_clear(t, sizeof(t));
 }
 
 __global__ void sha3_256_n(
@@ -685,6 +695,8 @@ __device__ void sha3_512(
 	{
 		output[i] = t[i];
 	}
+    fips202_clear(s, sizeof(s));
+    fips202_clear(t, sizeof(t));
 }
 
 __global__ void sha3_512_n(

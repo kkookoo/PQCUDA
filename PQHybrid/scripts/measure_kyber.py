@@ -1,4 +1,4 @@
-"""Measure full Kyber KEM APIs (CPU work, allocations and transfers included)."""
+"""Measure full ML-KEM-1024 KEM APIs (CPU work, allocations and transfers included)."""
 import argparse
 import csv
 import ctypes
@@ -10,7 +10,7 @@ from time import perf_counter_ns
 def main():
     root = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--library', type=Path, default=root / 'build-cuda126/libpqcuda.so')
+    parser.add_argument('--library', type=Path, default=root / 'build-mlkem-cuda126/libpqcuda.so')
     parser.add_argument('--output', type=Path, default=root / 'results')
     parser.add_argument('--batches', type=int, nargs='+')
     args = parser.parse_args()
@@ -18,24 +18,25 @@ def main():
     lib = ctypes.CDLL(str(args.library.resolve()))
     size = ctypes.c_size_t
     ptr = ctypes.POINTER(ctypes.c_uint8)
-    lib.pqcuda_kyber1024_max_batch_size.restype = size
-    lib.pqcuda_kyber1024_tuned_kernel_count.restype = size
-    lib.pqcuda_kyber1024_apply_launch_profile.argtypes = [ctypes.POINTER(size), size]
-    signatures = {'keypair': [ptr, ptr, size], 'encapsulate': [ptr, ptr, ptr, size],
-                  'decapsulate': [ptr, ptr, ptr, size]}
+    lib.kem_max_batch_size.restype = size
+    lib.tuned_kernel_count.restype = size
+    lib.kem_apply_launch_profile.argtypes = [ctypes.POINTER(size), size]
+    signatures = {'kem_keypair': [ptr, size, ptr, size, size],
+                  'encapsulate': [ptr, size, ptr, size, ptr, size, size],
+                  'decapsulate': [ptr, size, ptr, size, ptr, size, size]}
     for name, signature in signatures.items():
-        getattr(lib, f'pqcuda_kyber1024_{name}_batch').argtypes = signature
-    maximum = lib.pqcuda_kyber1024_max_batch_size()
+        getattr(lib, f'{name}_batch').argtypes = signature
+    maximum = lib.kem_max_batch_size()
     batches = sorted(set(args.batches or
                          [n for n in (1, 32, 128, 512, 1024, 2048, 4096, 8192, 16384)
                           if n < maximum] + [maximum]))
     if any(n < 1 or n > maximum for n in batches):
         parser.error(f'batches must be between 1 and {maximum}')
-    count = lib.pqcuda_kyber1024_tuned_kernel_count()
+    count = lib.tuned_kernel_count()
     blocks = []
     for block in (16, 32, 64, 128, 192, 256, 512, 1024):
         # A single grid/block label is valid only when every kernel supports it.
-        if lib.pqcuda_kyber1024_apply_launch_profile((size * count)(*([block] * count)), count) == 0:
+        if lib.kem_apply_launch_profile((size * count)(*([block] * count)), count) == 0:
             blocks.append(block)
         else:
             print(f'Skipping block={block}: not supported by all kernels', flush=True)
@@ -43,10 +44,11 @@ def main():
         raise RuntimeError('No supported launch configuration; check CUDA access')
 
     def checked(name, *values):
-        if getattr(lib, f'pqcuda_kyber1024_{name}_batch')(*values):
+        sized = [value for array in values[:-1] for value in (array, len(array))] + [values[-1]]
+        if getattr(lib, f'{name}_batch')(*sized):
             raise RuntimeError(f'{name} failed at batch={batch}, block={block}')
 
-    path = args.output / 'kyber_operation_throughput.csv'
+    path = args.output / 'mlkem1024_operation_throughput.csv'
     with path.open('w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=['operation', 'batch', 'block', 'grid',
                                 'median_total_ms', 'throughput_ops_s', 'warmups', 'samples', 'timing_scope'])
@@ -56,13 +58,13 @@ def main():
             pk, sk, ct, ss, recovered = buf(1568), buf(3168), buf(1568), buf(32), buf(32)
             for block in blocks:
                 profile = (size * count)(*([block] * count))
-                if lib.pqcuda_kyber1024_apply_launch_profile(profile, count):
+                if lib.kem_apply_launch_profile(profile, count):
                     raise RuntimeError('Cannot apply launch profile')
                 # Prepare valid inputs outside all measured regions.
-                checked('keypair', pk, sk, batch)
+                checked('kem_keypair', pk, sk, batch)
                 checked('encapsulate', ct, ss, pk, batch)
                 for operation, name, values in (
-                    ('KeyGen', 'keypair', (pk, sk, batch)),
+                    ('KeyGen', 'kem_keypair', (pk, sk, batch)),
                     ('Encaps', 'encapsulate', (ct, ss, pk, batch)),
                     ('Decaps', 'decapsulate', (recovered, ct, sk, batch)),
                 ):

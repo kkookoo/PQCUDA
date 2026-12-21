@@ -20,13 +20,14 @@
 #include <cstdint>
 
 #include "params.h"
+#include "mldsa_input.h"
 #include "util.cuh"
 
 #define ALIGN_TO_256_BYTES(x) ((((x) + 255) / 256) * 256)
 
 int crypto_sign_keypair(uint8_t *pk, uint8_t *sk,
                         uint8_t *d_keypair_mem_pool, size_t keypair_mem_pool_pitch,
-                        size_t batch_size = 1, cudaStream_t stream = nullptr, size_t rand_index = 0);
+                        size_t batch_size = 1, cudaStream_t stream = nullptr);
 
 struct sign_lut_element {
     int done_flag = 0;
@@ -72,11 +73,11 @@ int crypto_sign_signature(uint8_t *sig, size_t sig_pitch, size_t *siglen,
                           const uint8_t *sk,
                           uint8_t *d_sign_mem_pool, size_t d_sign_mem_pool_pitch,
                           uint8_t *d_temp_mem_pool, size_t d_temp_mem_pool_pitch,
-                          task_lut &lut, size_t exec_threshold, size_t batch_size = 1, cudaStream_t stream = nullptr);
+                          task_lut &lut, size_t exec_threshold, size_t batch_size = 1, cudaStream_t stream = nullptr, MldsaOptions options = {});
 
 void crypto_sign_verify(int *ret,
                         const uint8_t *sig, size_t sig_pitch, size_t siglen,
                         const uint8_t *m, size_t m_pitch, size_t mlen,
                         const uint8_t *pk,
                         uint8_t *d_verify_mem_pool, size_t verify_mem_pool_pitch,
-                        size_t batch_size = 1, cudaStream_t stream = nullptr);
+                        size_t batch_size = 1, cudaStream_t stream = nullptr, MldsaOptions options = {});

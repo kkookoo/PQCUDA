@@ -1,0 +1,11 @@
+{
+  "nsys_2024.5.1_cuda": "FAILED: No GPU associated to the given UUID",
+  "nsys_2026.1.3_cuda_and_cuda_sw": "FAILED: TimeConversion.cpp ConvertGpuTicksToSyncNs InternalErrorException",
+  "nsys_2026.1.3_nvtx_only": "SUCCESS: CPU markers only; no GPU activity trace",
+  "ncu_2026.2.1_and_2024.3.2": "FAILED: Nsight Compute failed to connect to the CUDA driver (stub libcuda.so[.1] on path?)",
+  "analysis_excluded_repeat": 1,
+  "reason": "Overlapped a short independent NVTX GPU run; only repeats 2\u20135 summarized",
+  "representative_samples": 400,
+  "analysis_samples_used": 160,
+  "validation": "Batch-wide shared secret match after every measurement block"
+}

@@ -38,12 +38,7 @@ void randombytes(uint8_t *out, size_t outlen, uint64_t ctr) {
 }
 
 int main() {
-    char filename[10];
-    sprintf(filename, "tvecs%d", DILITHIUM_MODE);
-    FILE *fp = fopen(filename, "w");
-
-    unsigned int i, j;
-    uint8_t buf[CRYPTO_SECRETKEYBYTES];
+    unsigned int i;
     size_t siglen;
 
     uint8_t *h_pk, *h_sk, *h_m, *h_sig;
@@ -69,8 +64,7 @@ int main() {
 
     cudaMallocPitch(&d_keypair_mem_pool, &keypair_mem_pool_pitch, mem_size_per_keypair, NVECTORS);
 
-    crypto_sign_keypair(h_pk, h_sk, d_keypair_mem_pool, keypair_mem_pool_pitch, NVECTORS);
-    cudaDeviceSynchronize();
+    if (crypto_sign_keypair(h_pk, h_sk, d_keypair_mem_pool, keypair_mem_pool_pitch, NVECTORS) != 0 || cudaDeviceSynchronize() != cudaSuccess) return 1;
 
     cudaFree(d_keypair_mem_pool);
 
@@ -81,8 +75,8 @@ int main() {
     size_t byte_size = ALIGN_TO_256_BYTES(CRYPTO_BYTES) +                                           // sig
                        ALIGN_TO_256_BYTES(CRYPTO_SECRETKEYBYTES) +                                  // sk
                        ALIGN_TO_256_BYTES(SEEDBYTES) +                                              // d_rho
-                       ALIGN_TO_256_BYTES(SEEDBYTES + MLEN) +                                       // d_tr || d_m
-                       ALIGN_TO_256_BYTES(SEEDBYTES + CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
+                       ALIGN_TO_256_BYTES(TRBYTES + 2 + MLEN) +                                       // d_tr || d_m
+                       ALIGN_TO_256_BYTES(SEEDBYTES + RNDBYTES + CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
                        // d_key || d_mu || d_w1_packed
                        ALIGN_TO_256_BYTES(CRHBYTES);                                                // d_rhoprime
 
@@ -127,11 +121,10 @@ int main() {
 
     cudaMallocPitch(&d_temp_mem_pool, &d_temp_mem_pool_pitch, temp_mem_size, exec_threshold);
 
-    crypto_sign_signature(h_sig, CRYPTO_BYTES, &siglen, h_m, MLEN, MLEN, h_sk,
+    if (crypto_sign_signature(h_sig, CRYPTO_BYTES, &siglen, h_m, MLEN, MLEN, h_sk,
                           d_sign_mem_pool, d_sign_mem_pool_pitch,
                           d_temp_mem_pool, d_temp_mem_pool_pitch,
-                          lut, exec_threshold, NVECTORS);
-    cudaDeviceSynchronize();
+                          lut, exec_threshold, NVECTORS) != 0 || cudaDeviceSynchronize() != cudaSuccess) return 1;
 
     cudaFree(d_sign_mem_pool);
     cudaFree(d_temp_mem_pool);
@@ -149,10 +142,10 @@ int main() {
     size_t byte_size_per_verify = ALIGN_TO_256_BYTES(CRYPTO_BYTES) +                               // sig
                                   ALIGN_TO_256_BYTES(CRYPTO_PUBLICKEYBYTES) +
                                   // pk (rho || t1(packed))
-                                  ALIGN_TO_256_BYTES(SEEDBYTES + MLEN) +                           // muprime || m
+                                  ALIGN_TO_256_BYTES(TRBYTES + 2 + MLEN) +                           // muprime || m
                                   ALIGN_TO_256_BYTES(CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
                                   // mu || w1_prime_packed
-                                  ALIGN_TO_256_BYTES(SEEDBYTES);                                   // c_tilde
+                                  ALIGN_TO_256_BYTES(CTILDEBYTES);                                   // c_tilde
 
     size_t mem_size_per_verify = byte_size_per_verify +                                     // align to 4 bytes
                                  DILITHIUM_K * DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +// mat
@@ -170,45 +163,19 @@ int main() {
                        h_m, MLEN, MLEN,
                        h_pk,
                        d_verify_mem_pool, d_verify_mem_pool_pitch, NVECTORS);
-    cudaDeviceSynchronize();
+    if (cudaDeviceSynchronize() != cudaSuccess) return 1;
 
     cudaFree(d_verify_mem_pool);
 
     for (i = 0; i < NVECTORS; ++i) {
         if (h_ret[i]) {
-            fprintf(fp, "Signature verification failed! %u\n", i);
             fprintf(stderr, "Signature verification failed! %u\n", i);
+            return 1;
         }
     }
-
-    for (i = 0; i < NVECTORS; ++i) {
-        fprintf(fp, "count = %u\n", i);
-
-        fprintf(fp, "m = ");
-        for (j = 0; j < MLEN; ++j)
-            fprintf(fp, "%02x", h_m[i * MLEN + j]);
-        fprintf(fp, "\n");
-
-        shake256(buf, 32, h_pk + i * CRYPTO_PUBLICKEYBYTES, CRYPTO_PUBLICKEYBYTES);
-        fprintf(fp, "pk = ");
-        for (j = 0; j < 32; ++j)
-            fprintf(fp, "%02x", buf[j]);
-        fprintf(fp, "\n");
-
-        shake256(buf, 32, h_sk + i * CRYPTO_SECRETKEYBYTES, CRYPTO_SECRETKEYBYTES);
-        fprintf(fp, "sk = ");
-        for (j = 0; j < 32; ++j)
-            fprintf(fp, "%02x", buf[j]);
-        fprintf(fp, "\n");
-
-        shake256(buf, 32, h_sig + i * CRYPTO_BYTES, CRYPTO_BYTES);
-        fprintf(fp, "sig = ");
-        for (j = 0; j < 32; ++j)
-            fprintf(fp, "%02x", buf[j]);
-        fprintf(fp, "\n");
-    }
-
-    fclose(fp);
+    cudaFreeHost(h_ret);
+    volatile uint8_t *wipe = h_sk;
+    for (size_t j = 0; j < NVECTORS * CRYPTO_SECRETKEYBYTES; ++j) wipe[j] = 0;
     cudaFreeHost(h_pk);
     cudaFreeHost(h_sk);
     cudaFreeHost(h_m);

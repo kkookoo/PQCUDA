@@ -9,6 +9,7 @@ set(CMAKE_CUDA_SEPARABLE_COMPILATION ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_package(CUDAToolkit REQUIRED)
+find_package(OpenSSL 1.1.1 REQUIRED COMPONENTS Crypto)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 include(GNUInstallDirs)
 include(CTest)
@@ -58,6 +59,7 @@ set(DILITHIUM_GLOBAL_SYMBOLS
     crypto_sign_kernel_variant_count crypto_sign_tuning_stage_name
     crypto_sign_kernel_variant_name crypto_sign_tuning_begin
     crypto_sign_tuning_end
+    notmp_shake_kernel notmp_shake_new_kernel
     gpu_keypair gpu_verify ntt_inner invntt_inner c_zetas
     polyvec_matrix_expand_kernel polyvec_matrix_expand_opt_kernel
     unpack_fuse_ntt_kernel unpack_fuse_ntt_radix2_kernel
@@ -99,17 +101,17 @@ add_library(dilithium_wrapper5 OBJECT src/dilithium_wrapper.cu)
 foreach(mode IN ITEMS 2 3 5)
     target_compile_definitions(dilithium_wrapper${mode} PRIVATE
         DILITHIUM_MODE=${mode}
-        "PQC_DILITHIUM_ENTRY=pqcuda_dilithium${mode}_sign_verify"
-        "PQC_DILITHIUM_KEYPAIR_ENTRY=pqcuda_dilithium${mode}_keypair"
-        "PQC_DILITHIUM_SIGN_ENTRY=pqcuda_dilithium${mode}_sign"
-        "PQC_DILITHIUM_VERIFY_ENTRY=pqcuda_dilithium${mode}_verify"
-        "PQC_DILITHIUM_KEYPAIR_BATCH_ENTRY=pqcuda_dilithium${mode}_keypair_batch"
-        "PQC_DILITHIUM_SIGN_BATCH_ENTRY=pqcuda_dilithium${mode}_sign_batch"
-        "PQC_DILITHIUM_VERIFY_BATCH_ENTRY=pqcuda_dilithium${mode}_verify_batch"
-        "PQC_DILITHIUM_TUNE_ENTRY=pqcuda_dilithium${mode}_tune_sign_kernels"
-        "PQC_DILITHIUM_TUNED_STAGE_COUNT_ENTRY=pqcuda_dilithium${mode}_tuned_stage_count"
-        "PQC_DILITHIUM_TUNED_STAGE_NAME_ENTRY=pqcuda_dilithium${mode}_tuned_stage_name"
-        "PQC_DILITHIUM_TUNED_VARIANT_NAME_ENTRY=pqcuda_dilithium${mode}_tuned_variant_name"
+        "PQC_DILITHIUM_ENTRY=impl${mode}_sign_verify"
+        "PQC_DILITHIUM_KEYPAIR_ENTRY=impl${mode}_keypair"
+        "PQC_DILITHIUM_SIGN_ENTRY=impl${mode}_sign"
+        "PQC_DILITHIUM_VERIFY_ENTRY=impl${mode}_verify"
+        "PQC_DILITHIUM_KEYPAIR_BATCH_ENTRY=impl${mode}_keypair_batch"
+        "PQC_DILITHIUM_SIGN_BATCH_ENTRY=impl${mode}_sign_batch"
+        "PQC_DILITHIUM_VERIFY_BATCH_ENTRY=impl${mode}_verify_batch"
+        "PQC_DILITHIUM_TUNE_ENTRY=impl${mode}_tune_sign_kernels"
+        "PQC_DILITHIUM_TUNED_STAGE_COUNT_ENTRY=impl${mode}_tuned_stage_count"
+        "PQC_DILITHIUM_TUNED_STAGE_NAME_ENTRY=impl${mode}_tuned_stage_name"
+        "PQC_DILITHIUM_TUNED_VARIANT_NAME_ENTRY=impl${mode}_tuned_variant_name"
         "crypto_sign_keypair=dilithium${mode}_crypto_sign_keypair"
         "crypto_sign_signature=dilithium${mode}_crypto_sign_signature"
         "crypto_sign_verify=dilithium${mode}_crypto_sign_verify"
@@ -161,6 +163,7 @@ foreach(target IN ITEMS pqcuda pqcuda_static)
     )
 
     target_link_libraries(${target} PRIVATE
+        OpenSSL::Crypto
         kyber_gpu
         cuDilithium2
         cuDilithium3
@@ -201,13 +204,62 @@ set_target_properties(pqcuda_test pqcuda_test_static PROPERTIES
 )
 
 if(BUILD_TESTING)
-    # Fixed entropy is isolated to this executable; production RNG is unchanged.
-    add_executable(pqcuda_kyber_kat_test tests/kyber_kat_test.cpp src/kyber_wrapper.cu src/benchmark_gpu.cu)
-    target_include_directories(pqcuda_kyber_kat_test PRIVATE include src "${KYBER_DIR}")
-    target_link_libraries(pqcuda_kyber_kat_test PRIVATE kyber_gpu pqcuda_fips202_cpu CUDA::cudart)
-    set_target_properties(pqcuda_kyber_kat_test PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
-    add_test(NAME kyber_kat COMMAND pqcuda_kyber_kat_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/kat/kyber1024_round2.bin")
-    set_tests_properties(kyber_kat PROPERTIES SKIP_RETURN_CODE 77)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        foreach(cli IN ITEMS pqcuda_test pqcuda_test_static)
+            add_test(NAME mldsa_cli_${cli} COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/mldsa_cli_test.py" "$<TARGET_FILE:${cli}>")
+            add_test(NAME mlkem_cli_${cli} COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/mlkem_cli_test.py"
+                "$<TARGET_FILE:${cli}>" "${CMAKE_CURRENT_SOURCE_DIR}/tests/acvp/mlkem1024.txt")
+        endforeach()
+    endif()
+    add_executable(pqcuda_mldsa_driver tests/mldsa_driver.cpp)
+    target_link_libraries(pqcuda_mldsa_driver PRIVATE pqcuda_static)
+    set_target_properties(pqcuda_mldsa_driver PROPERTIES CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    add_test(NAME mldsa_edges COMMAND pqcuda_mldsa_driver --edges)
+    set(MLDSA_ACVP_DIR "" CACHE PATH "Directory with pinned NIST ML-DSA JSON files")
+    if(MLDSA_ACVP_DIR AND Python3_Interpreter_FOUND)
+        add_test(NAME mldsa_acvp COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/mldsa_acvp.py"
+            "$<TARGET_FILE:pqcuda_mldsa_driver>" "${MLDSA_ACVP_DIR}")
+    endif()
+    # JSON parsing stays in Python; this test-only driver runs the CUDA KeyGen.
+    add_executable(pqcuda_mlkem_keygen_driver tests/mlkem_keygen_driver.cpp src/kyber_wrapper.cu)
+    target_compile_definitions(pqcuda_mlkem_keygen_driver PRIVATE PQCUDA_MLKEM_TESTING PQCUDA_STATIC)
+    target_include_directories(pqcuda_mlkem_keygen_driver PRIVATE include src "${KYBER_DIR}")
+    target_link_libraries(pqcuda_mlkem_keygen_driver PRIVATE kyber_gpu pqcuda_fips202_cpu CUDA::cudart)
+    set_target_properties(pqcuda_mlkem_keygen_driver PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME mlkem_keygen_json_v1_1_0_41 COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/mlkem_keygen_json_test.py"
+            --driver "$<TARGET_FILE:pqcuda_mlkem_keygen_driver>"
+            --vectors "${CMAKE_CURRENT_SOURCE_DIR}/tests/acvp/v1.1.0.41/ML-KEM-keyGen-FIPS203")
+        set_tests_properties(mlkem_keygen_json_v1_1_0_41 PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+    add_executable(pqcuda_mlkem_encapdecap_driver tests/mlkem_encapdecap_driver.cpp src/kyber_wrapper.cu)
+    target_compile_definitions(pqcuda_mlkem_encapdecap_driver PRIVATE PQCUDA_STATIC)
+    target_include_directories(pqcuda_mlkem_encapdecap_driver PRIVATE include src "${KYBER_DIR}")
+    target_link_libraries(pqcuda_mlkem_encapdecap_driver PRIVATE kyber_gpu pqcuda_fips202_cpu CUDA::cudart)
+    set_target_properties(pqcuda_mlkem_encapdecap_driver PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME mlkem_encapdecap_json_v1_1_0_41 COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/mlkem_encapdecap_json_test.py"
+            --driver "$<TARGET_FILE:pqcuda_mlkem_encapdecap_driver>"
+            --vectors "${CMAKE_CURRENT_SOURCE_DIR}/tests/acvp/v1.1.0.41/ML-KEM-encapDecap-FIPS203")
+        set_tests_properties(mlkem_encapdecap_json_v1_1_0_41 PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
+    add_executable(pqcuda_mlkem_acvp_test tests/mlkem_acvp_test.cpp src/kyber_wrapper.cu src/benchmark_gpu.cu)
+    target_compile_definitions(pqcuda_mlkem_acvp_test PRIVATE PQCUDA_MLKEM_TESTING PQCUDA_STATIC)
+    target_include_directories(pqcuda_mlkem_acvp_test PRIVATE include src "${KYBER_DIR}")
+    target_link_libraries(pqcuda_mlkem_acvp_test PRIVATE kyber_gpu pqcuda_fips202_cpu CUDA::cudart)
+    set_target_properties(pqcuda_mlkem_acvp_test PROPERTIES CUDA_SEPARABLE_COMPILATION ON CUDA_RESOLVE_DEVICE_SYMBOLS ON)
+    add_test(NAME mlkem_acvp COMMAND pqcuda_mlkem_acvp_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/acvp/mlkem1024.txt")
+    set_tests_properties(mlkem_acvp PROPERTIES SKIP_RETURN_CODE 77)
+    add_executable(pqcuda_mlkem_support_test tests/mlkem_support_test.cpp)
+    target_include_directories(pqcuda_mlkem_support_test PRIVATE src)
+    target_link_libraries(pqcuda_mlkem_support_test PRIVATE pqcuda_fips202_cpu)
+    add_test(NAME mlkem_support COMMAND pqcuda_mlkem_support_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/acvp/mlkem1024.txt")
     add_executable(pqcuda_common_crypto_roundtrip_test tests/common_crypto_roundtrip_test.cpp)
     target_link_libraries(pqcuda_common_crypto_roundtrip_test PRIVATE pqcuda CUDA::cudart)
     add_test(NAME common_crypto_roundtrip COMMAND pqcuda_common_crypto_roundtrip_test)

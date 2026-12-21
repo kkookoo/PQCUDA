@@ -26,7 +26,7 @@ extern "C" size_t pqcuda_benchmark_workloads(
     return benchmark_workloads(maximum, counts, capacity, 32);
 }
 
-extern "C" size_t pqcuda_dilithium_benchmark_workloads(
+extern "C" size_t benchmark_workloads(
     size_t maximum, size_t *counts, size_t capacity) {
     // Dilithium maps an item to a warp/block, rather than a single thread.
     return benchmark_workloads(maximum, counts, capacity, 4);

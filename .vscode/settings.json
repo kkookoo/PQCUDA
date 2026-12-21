@@ -1,0 +1,11 @@
+{
+    "cmake.sourceDirectory": "/home/junekoo/PQCUDA/PQHybrid",
+    "C_Cpp.default.includePath": [
+        "${workspaceFolder}/PQHybrid/include",
+        "${workspaceFolder}/PQHybrid/src",
+        "${workspaceFolder}/common",
+        "${workspaceFolder}/ML-KEM/Kyber1024/Kyber_GPU_Batched",
+        "${workspaceFolder}/ML-DSA/cuDilithium/include",
+        "/usr/local/cuda-12.6/include"
+    ]
+}

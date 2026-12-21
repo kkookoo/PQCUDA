@@ -63,4 +63,6 @@ void indcpa_dec(int COUNT, poly_set4* ps, unsigned char *m,
 
 void print_data(const char* text, unsigned char* data, int length);
 
+cudaError_t indcpa_last_launch_error();
+
 #endif

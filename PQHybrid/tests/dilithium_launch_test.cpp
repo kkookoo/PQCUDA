@@ -13,8 +13,8 @@ int dilithium5_crypto_sign_set_kernel_variant(int, int);
 } } while (0)
 
 int main() {
-    const pqcuda_dilithium_mode modes[] = {
-        PQCUDA_DILITHIUM_MODE_2, PQCUDA_DILITHIUM_MODE_3, PQCUDA_DILITHIUM_MODE_5};
+    const signature_mode modes[] = {
+        PQCUDA_MLDSA_44, PQCUDA_MLDSA_65, PQCUDA_MLDSA_87};
     int (*const select[])(int, int) = {
         dilithium2_crypto_sign_set_kernel_variant,
         dilithium3_crypto_sign_set_kernel_variant,
@@ -28,9 +28,9 @@ int main() {
             for (int variant = 0; variant < variants[stage]; ++variant) {
                 CHECK(select[m](static_cast<int>(stage), variant) == 0);
                 for (size_t batch : workloads) {
-                    CHECK(pqcuda_dilithium_tuned_launch_config(modes[m], stage, batch, &config) == 0);
+                    CHECK(tuned_launch_config(modes[m], stage, batch, &config) == 0);
                     CHECK(std::strcmp(config.kernel_name,
-                        pqcuda_dilithium_tuned_variant_name(modes[m], stage)) == 0);
+                        tuned_variant_name(modes[m], stage)) == 0);
                     const bool four_items = variant == 1 &&
                         (stage == 0 || stage == 1 || stage == 3 || stage == 5);
                     const bool wide = (stage == 2 && variant > 0) ||
@@ -43,27 +43,27 @@ int main() {
                 }
             }
         }
-        CHECK(pqcuda_dilithium_get_launch_profile(modes[m], saved, 7) == 0);
+        CHECK(get_launch_profile(modes[m], saved, 7) == 0);
         CHECK(select[m](0, 0) == 0);
-        CHECK(pqcuda_dilithium_apply_launch_profile(modes[m], saved, 7) == 0);
-        CHECK(pqcuda_dilithium_get_launch_profile(modes[m], restored, 7) == 0);
+        CHECK(apply_launch_profile(modes[m], saved, 7) == 0);
+        CHECK(get_launch_profile(modes[m], restored, 7) == 0);
         CHECK(std::memcmp(saved, restored, sizeof(saved)) == 0);
         saved[6] = 999;
-        CHECK(pqcuda_dilithium_apply_launch_profile(modes[m], saved, 7) == -1);
-        CHECK(pqcuda_dilithium_get_launch_profile(modes[m], saved, 7) == 0);
+        CHECK(apply_launch_profile(modes[m], saved, 7) == -1);
+        CHECK(get_launch_profile(modes[m], saved, 7) == 0);
         CHECK(std::memcmp(saved, restored, sizeof(saved)) == 0);
-        CHECK(pqcuda_dilithium_tuned_launch_config(modes[m], 7, 1, &config) == -1);
-        CHECK(pqcuda_dilithium_tuned_launch_config(modes[m], 0, 0, &config) == -1);
-        CHECK(pqcuda_dilithium_tuned_launch_config(modes[m], 0, 32769, &config) == -1);
-        CHECK(pqcuda_dilithium_tuned_launch_config(modes[m], 0, 1, nullptr) == -1);
+        CHECK(tuned_launch_config(modes[m], 7, 1, &config) == -1);
+        CHECK(tuned_launch_config(modes[m], 0, 0, &config) == -1);
+        CHECK(tuned_launch_config(modes[m], 0, 32769, &config) == -1);
+        CHECK(tuned_launch_config(modes[m], 0, 1, nullptr) == -1);
         CHECK(select[m](0, 0) == 0);
-        CHECK(pqcuda_dilithium_tuned_launch_config(modes[m], 0, 3, &config) == 0);
+        CHECK(tuned_launch_config(modes[m], 0, 3, &config) == 0);
         CHECK(select[m](0, 1) == 0);
         CHECK(config.grid_x == 3 && config.block_y == 1);
         CHECK(std::strcmp(config.kernel_name, "notmp_shake_kernel") == 0);
     }
-    CHECK(pqcuda_dilithium_tuned_launch_config(
-        static_cast<pqcuda_dilithium_mode>(4), 0, 1, &config) == -1);
+    CHECK(tuned_launch_config(
+        static_cast<signature_mode>(4), 0, 1, &config) == -1);
     std::puts("PASS: all modes/variants, launch geometry, snapshots and invalid arguments");
     return 0;
 }

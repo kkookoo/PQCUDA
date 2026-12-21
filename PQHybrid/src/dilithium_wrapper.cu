@@ -18,52 +18,52 @@
       PQC_JOIN_MODE_IMPL(prefix, mode, suffix)
   #ifndef PQC_DILITHIUM_ENTRY
   #define PQC_DILITHIUM_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _sign_verify)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _sign_verify)
   #endif
   #ifndef PQC_DILITHIUM_KEYPAIR_ENTRY
   #define PQC_DILITHIUM_KEYPAIR_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _keypair)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _keypair)
   #endif
   #ifndef PQC_DILITHIUM_SIGN_ENTRY
   #define PQC_DILITHIUM_SIGN_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _sign)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _sign)
   #endif
   #ifndef PQC_DILITHIUM_VERIFY_ENTRY
   #define PQC_DILITHIUM_VERIFY_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _verify)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _verify)
   #endif
   #ifndef PQC_DILITHIUM_KEYPAIR_BATCH_ENTRY
   #define PQC_DILITHIUM_KEYPAIR_BATCH_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _keypair_batch)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _keypair_batch)
   #endif
   #ifndef PQC_DILITHIUM_SIGN_BATCH_ENTRY
   #define PQC_DILITHIUM_SIGN_BATCH_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _sign_batch)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _sign_batch)
   #endif
   #ifndef PQC_DILITHIUM_VERIFY_BATCH_ENTRY
   #define PQC_DILITHIUM_VERIFY_BATCH_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _verify_batch)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _verify_batch)
   #endif
   #ifndef PQC_DILITHIUM_TUNE_ENTRY
   #define PQC_DILITHIUM_TUNE_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _tune_sign_kernels)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _tune_sign_kernels)
   #endif
   #ifndef PQC_DILITHIUM_TUNED_STAGE_COUNT_ENTRY
   #define PQC_DILITHIUM_TUNED_STAGE_COUNT_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _tuned_stage_count)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _tuned_stage_count)
   #endif
   #ifndef PQC_DILITHIUM_TUNED_STAGE_NAME_ENTRY
   #define PQC_DILITHIUM_TUNED_STAGE_NAME_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _tuned_stage_name)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _tuned_stage_name)
   #endif
   #ifndef PQC_DILITHIUM_TUNED_VARIANT_NAME_ENTRY
   #define PQC_DILITHIUM_TUNED_VARIANT_NAME_ENTRY \
-      PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _tuned_variant_name)
+      PQC_JOIN_MODE(impl, DILITHIUM_MODE, _tuned_variant_name)
   #endif
 
   namespace {
 
-  constexpr size_t BATCH_SIZE = 1;
+
   constexpr size_t EXEC_THRESHOLD = 2048;
 
   bool cuda_ok(cudaError_t error)
@@ -73,227 +73,14 @@
 
   } // namespace
 
-  extern "C" int PQC_DILITHIUM_ENTRY(const uint8_t *message, size_t message_length)
-  {
-      int result = -1;
-      int verify_result = -1;
-      size_t signature_length = 0;
-
-      std::vector<uint8_t> public_key(CRYPTO_PUBLICKEYBYTES);
-      std::vector<uint8_t> secret_key(CRYPTO_SECRETKEYBYTES);
-      std::vector<uint8_t> signature(CRYPTO_BYTES);
-
-      uint8_t *keypair_pool = nullptr;
-      uint8_t *sign_pool = nullptr;
-      uint8_t *temp_pool = nullptr;
-      uint8_t *verify_pool = nullptr;
-
-      size_t keypair_pitch = 0;
-      size_t sign_pitch = 0;
-      size_t temp_pitch = 0;
-      size_t verify_pitch = 0;
-
-      task_lut lut{};
-
-      do {
-
-      /*
-       * Key generation memory
-       */
-      const size_t keypair_bytes = ALIGN_TO_256_BYTES(CRYPTO_PUBLICKEYBYTES) + ALIGN_TO_256_BYTES(CRYPTO_SECRETKEYBYTES) + DILITHIUM_K * DILITHIUM_N * sizeof(int32_t);
-
-      if (!cuda_ok(cudaMallocPitch(&keypair_pool, &keypair_pitch, keypair_bytes, BATCH_SIZE))) 
-      {
-          break;
+  namespace {
+  struct SecretKey : std::vector<uint8_t> {
+      using std::vector<uint8_t>::vector;
+      ~SecretKey() {
+          volatile uint8_t *p = data();
+          for (size_t i = 0; i < size(); ++i) p[i] = 0;
       }
-
-      if (crypto_sign_keypair(public_key.data(), secret_key.data(), keypair_pool, keypair_pitch, BATCH_SIZE) != 0) 
-      {
-          break;
-      }
-
-      if (!cuda_ok(cudaDeviceSynchronize())) 
-      {
-          break;
-      }
-
-      /*
-       * Signing memory
-       */
-      const size_t sign_byte_area =
-          ALIGN_TO_256_BYTES(CRYPTO_BYTES) +
-          ALIGN_TO_256_BYTES(CRYPTO_SECRETKEYBYTES) +
-          ALIGN_TO_256_BYTES(SEEDBYTES) +
-          ALIGN_TO_256_BYTES(SEEDBYTES + message_length) +
-          ALIGN_TO_256_BYTES(SEEDBYTES + CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
-          ALIGN_TO_256_BYTES(CRHBYTES);
-
-      const size_t sign_integer_area =
-          DILITHIUM_K * DILITHIUM_L * DILITHIUM_N * sizeof(int32_t)
-          +
-          DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_N * sizeof(int32_t);
-
-      if (!cuda_ok(cudaMallocPitch(&sign_pool, &sign_pitch, sign_byte_area + sign_integer_area, BATCH_SIZE))) 
-      {
-          break;
-      }
-
-      /*
-       * Temporary signing memory
-       */
-      lut.sign_lut.resize(BATCH_SIZE);
-
-      if (!cuda_ok(cudaMallocHost(&lut.h_exec_lut, sizeof(uint32_t) * EXEC_THRESHOLD))) 
-      {
-          break;
-      }
-
-      if (!cuda_ok(cudaMallocHost(&lut.h_done_lut, sizeof(uint8_t) * EXEC_THRESHOLD))) 
-      {
-          break;
-      }
-
-      if (!cuda_ok(cudaMallocHost(&lut.h_copy_lut, sizeof(copy_lut_element) * EXEC_THRESHOLD))) 
-      {
-          break;
-      }
-
-      if (!cuda_ok(cudaMalloc(&lut.d_exec_lut, sizeof(uint32_t) * EXEC_THRESHOLD))) 
-      {
-          break;
-      }
-
-      if (!cuda_ok(cudaMalloc(&lut.d_done_lut, sizeof(uint8_t) * EXEC_THRESHOLD))) 
-      {
-          break;
-      }
-
-      if (!cuda_ok(cudaMalloc(&lut.d_copy_lut, sizeof(copy_lut_element) * EXEC_THRESHOLD))) 
-      {
-          break;
-      }
-
-      const size_t temp_byte_area = ALIGN_TO_256_BYTES(CRYPTO_BYTES) + ALIGN_TO_256_BYTES(CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES);
-
-      const size_t temp_integer_area =
-          DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t);
-
-      if (!cuda_ok(cudaMallocPitch(&temp_pool, &temp_pitch, temp_byte_area + temp_integer_area, EXEC_THRESHOLD))) 
-      {
-          break;
-      }
-
-      if (crypto_sign_signature(signature.data(), CRYPTO_BYTES, &signature_length, message, message_length, message_length, secret_key.data(), sign_pool, sign_pitch, temp_pool, temp_pitch, lut, EXEC_THRESHOLD, BATCH_SIZE) != 0) 
-      {
-          break;
-      }
-
-      if (!cuda_ok(cudaDeviceSynchronize())) 
-      {
-          break;
-      }
-
-      /*
-       * Verification memory
-       */
-      const size_t verify_byte_area =
-          ALIGN_TO_256_BYTES(CRYPTO_BYTES) +
-          ALIGN_TO_256_BYTES(CRYPTO_PUBLICKEYBYTES) +
-          ALIGN_TO_256_BYTES(SEEDBYTES + message_length) +
-          ALIGN_TO_256_BYTES(CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
-          ALIGN_TO_256_BYTES(SEEDBYTES);
-
-      const size_t verify_integer_area =
-          DILITHIUM_K * DILITHIUM_L * DILITHIUM_N * sizeof(int32_t)
-          +
-          DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_K * DILITHIUM_N * sizeof(int32_t) +
-          DILITHIUM_N * sizeof(int32_t) +
-          sizeof(int);
-
-      if (!cuda_ok(cudaMallocPitch(&verify_pool, &verify_pitch, verify_byte_area + verify_integer_area, BATCH_SIZE))) 
-      {
-          break;
-      }
-
-      crypto_sign_verify(&verify_result, signature.data(), CRYPTO_BYTES, signature_length, message, message_length, message_length, public_key.data(), verify_pool, verify_pitch, BATCH_SIZE);
-
-      if (!cuda_ok(cudaDeviceSynchronize())) 
-      {
-          break;
-      }
-
-      if (verify_result == 0) 
-      {
-          result = 0;
-      }
-
-      } while (false);
-      if (verify_pool != nullptr) 
-      {
-          cudaFree(verify_pool);
-      }
-
-      if (temp_pool != nullptr) 
-      {
-          cudaFree(temp_pool);
-      }
-
-      if (sign_pool != nullptr) 
-      {
-          cudaFree(sign_pool);
-      }
-
-      if (keypair_pool != nullptr) 
-      {
-          cudaFree(keypair_pool);
-      }
-
-      if (lut.d_copy_lut != nullptr) 
-      {
-          cudaFree(lut.d_copy_lut);
-      }
-
-      if (lut.d_done_lut != nullptr) 
-      {
-          cudaFree(lut.d_done_lut);
-      }
-
-      if (lut.d_exec_lut != nullptr) 
-      {
-          cudaFree(lut.d_exec_lut);
-      }
-
-      if (lut.h_copy_lut != nullptr) 
-      
-      {
-          cudaFreeHost(lut.h_copy_lut);
-      }
-
-      if (lut.h_done_lut != nullptr) 
-      {
-          cudaFreeHost(lut.h_done_lut);
-      }
-
-      if (lut.h_exec_lut != nullptr) 
-      {
-          cudaFreeHost(lut.h_exec_lut);
-      }
-
-      return result;
+  };
   }
 
   extern "C" int PQC_DILITHIUM_KEYPAIR_BATCH_ENTRY(uint8_t *public_key, uint8_t *secret_key, size_t batch_size) 
@@ -323,8 +110,10 @@
       const uint8_t *message,
       size_t message_length,
       const uint8_t *secret_key,
-      size_t batch_size)
+      size_t batch_size, MldsaOptions options = {})
   {
+      if (!batch_size || batch_size > max_batch_size() ||
+          message_length > SIZE_MAX / batch_size - 131072 || options.length > 255) return -1;
       if (signature == nullptr || signature_length == nullptr ||
           (message == nullptr && message_length != 0) || secret_key == nullptr ||
           batch_size == 0) {
@@ -343,8 +132,8 @@
               ALIGN_TO_256_BYTES(CRYPTO_BYTES) +
               ALIGN_TO_256_BYTES(CRYPTO_SECRETKEYBYTES) +
               ALIGN_TO_256_BYTES(SEEDBYTES) +
-              ALIGN_TO_256_BYTES(SEEDBYTES + message_length) +
-              ALIGN_TO_256_BYTES(SEEDBYTES + CRHBYTES +
+              ALIGN_TO_256_BYTES(TRBYTES + options.prefix() + message_length) +
+              ALIGN_TO_256_BYTES(SEEDBYTES + RNDBYTES + CRHBYTES +
                                  DILITHIUM_K * POLYW1_PACKEDBYTES) +
               ALIGN_TO_256_BYTES(CRHBYTES);
           const size_t sign_integer_area =
@@ -385,7 +174,7 @@
                   signature, CRYPTO_BYTES, signature_length,
                   message, message_length, message_length, secret_key,
                   sign_pool, sign_pitch, temp_pool, temp_pitch, lut,
-                  EXEC_THRESHOLD, batch_size) != 0) break;
+                  EXEC_THRESHOLD, batch_size, nullptr, options) != 0) break;
           if (!cuda_ok(cudaDeviceSynchronize())) break;
           result = 0;
       } while (false);
@@ -407,8 +196,10 @@
       const uint8_t *message,
       size_t message_length,
       const uint8_t *public_key,
-      size_t batch_size)
+      size_t batch_size, MldsaOptions options = {})
   {
+      if (!batch_size || batch_size > max_batch_size() ||
+          message_length > SIZE_MAX / batch_size - 131072 || options.length > 255) return -1;
       if (signature == nullptr || (message == nullptr && message_length != 0) ||
           public_key == nullptr || signature_length != CRYPTO_BYTES) {
           return -1;
@@ -421,9 +212,9 @@
       const size_t byte_area =
           ALIGN_TO_256_BYTES(CRYPTO_BYTES) +
           ALIGN_TO_256_BYTES(CRYPTO_PUBLICKEYBYTES) +
-          ALIGN_TO_256_BYTES(SEEDBYTES + message_length) +
+          ALIGN_TO_256_BYTES(TRBYTES + options.prefix() + message_length) +
           ALIGN_TO_256_BYTES(CRHBYTES + DILITHIUM_K * POLYW1_PACKEDBYTES) +
-          ALIGN_TO_256_BYTES(SEEDBYTES);
+          ALIGN_TO_256_BYTES(CTILDEBYTES);
       const size_t integer_area =
           DILITHIUM_K * DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +
           DILITHIUM_L * DILITHIUM_N * sizeof(int32_t) +
@@ -435,7 +226,7 @@
       }
       crypto_sign_verify(verify_results.data(), signature, CRYPTO_BYTES,
                          signature_length, message, message_length,
-                         message_length, public_key, pool, pitch, batch_size);
+                         message_length, public_key, pool, pitch, batch_size, nullptr, options);
       const cudaError_t sync_result = cudaDeviceSynchronize();
       cudaFree(pool);
       if (!cuda_ok(sync_result)) return -1;
@@ -470,11 +261,11 @@
           'P', 'Q', 'C', 'U', 'D', 'A'
       };
       if (batch_size == 0 ||
-          batch_size > pqcuda_dilithium_max_batch_size()) return -1;
+          batch_size > max_batch_size()) return -1;
 
       std::vector<uint8_t> public_key(
           batch_size * CRYPTO_PUBLICKEYBYTES);
-      std::vector<uint8_t> secret_key(
+      SecretKey secret_key(
           batch_size * CRYPTO_SECRETKEYBYTES);
       std::vector<uint8_t> signature(batch_size * CRYPTO_BYTES);
       std::vector<uint8_t> tuning_messages(
@@ -556,7 +347,7 @@
       return 0;
   }
 
-  extern "C" int PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _get_launch_profile)(
+  extern "C" int PQC_JOIN_MODE(impl, DILITHIUM_MODE, _get_launch_profile)(
       size_t *variants, size_t count) {
       if (!variants || count != DILITHIUM_TUNE_STAGE_COUNT) return -1;
       for (size_t i = 0; i < count; ++i)
@@ -564,7 +355,7 @@
       return 0;
   }
 
-  extern "C" int PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _apply_launch_profile)(
+  extern "C" int PQC_JOIN_MODE(impl, DILITHIUM_MODE, _apply_launch_profile)(
       const size_t *variants, size_t count) {
       if (!variants || count != DILITHIUM_TUNE_STAGE_COUNT) return -1;
       for (size_t i = 0; i < count; ++i)
@@ -580,10 +371,10 @@
       return DILITHIUM_TUNE_STAGE_COUNT;
   }
 
-  extern "C" int PQC_JOIN_MODE(pqcuda_dilithium, DILITHIUM_MODE, _tuned_launch_config)(
+  extern "C" int PQC_JOIN_MODE(impl, DILITHIUM_MODE, _tuned_launch_config)(
       size_t stage_index, size_t batch_size, pqcuda_launch_config *config) {
       if (!config || stage_index >= DILITHIUM_TUNE_STAGE_COUNT ||
-          batch_size == 0 || batch_size > pqcuda_dilithium_max_batch_size()) return -1;
+          batch_size == 0 || batch_size > max_batch_size()) return -1;
       const int stage = static_cast<int>(stage_index);
       const int variant = crypto_sign_get_kernel_variant(stage);
       config->kernel_name = crypto_sign_kernel_variant_name(stage, variant);
@@ -626,4 +417,14 @@
       const int stage = static_cast<int>(stage_index);
       return crypto_sign_kernel_variant_name(
           stage, crypto_sign_get_kernel_variant(stage));
+  }
+
+
+  extern "C" int PQC_DILITHIUM_ENTRY(const uint8_t *message, size_t length) {
+      std::vector<uint8_t> pk(CRYPTO_PUBLICKEYBYTES), sig(CRYPTO_BYTES);
+      SecretKey sk(CRYPTO_SECRETKEYBYTES);
+      size_t n = 0;
+      if (PQC_DILITHIUM_KEYPAIR_ENTRY(pk.data(), sk.data()) ||
+          PQC_DILITHIUM_SIGN_ENTRY(sig.data(), &n, message, length, sk.data())) return -1;
+      return PQC_DILITHIUM_VERIFY_ENTRY(sig.data(), n, message, length, pk.data());
   }

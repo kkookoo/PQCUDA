@@ -2,7 +2,13 @@
 
 ## Description
 
-CUDA implementation of Dilithium, a post-quantum signature scheme.
+This fork implements Pure ML-DSA (FIPS 204). The PQHybrid integration also
+provides single-message HashML-DSA signing and verification. It uses OpenSSL
+Crypto 1.1.1 or newer for CPU prehashing and the CUDA kernels for ML-DSA.
+Historical CUDA target suffixes
+2, 3 and 5 select ML-DSA-44, ML-DSA-65 and ML-DSA-87. Regenerate keys.
+Standalone tests exercise randomized batch round trips. For NIST ACVP
+comparisons see [the integration guide](../../PQHybrid/docs/MLDSA_MIGRATION.md).
 
 ## Prerequisites
 

@@ -138,6 +138,8 @@ __global__ void poly_getnoise(int COUNT, poly* r, unsigned char* seed, unsigned 
 
 		shake256_prf(buf, KYBER_ETA * KYBER_N / 4, seed + seed_o, nonce);
 		cbd(r, buf);
+        volatile unsigned char *wipe = buf;
+        for (size_t j = 0; j < sizeof(buf); ++j) wipe[j] = 0;
 	}
 }
 
