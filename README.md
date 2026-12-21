@@ -7,8 +7,8 @@ C API로 여러 요청을 한 번에 처리하고, 대화형 벤치마크로 배
 
 | 알고리즘 | 주요 기능 |
 | --- | --- |
-| [ML-KEM-1024](PQHybrid/docs/MLKEM1024_MIGRATION.md) | 키 쌍 생성, 캡슐화 및 역캡슐화 |
-| [ML-DSA-44/65/87](PQHybrid/docs/MLDSA_MIGRATION.md) | 키 쌍 생성, 전자서명 및 검증 |
+| [ML-KEM-1024](PQHybrid/docs/MLKEM1024_MIGRATION.md) | 키 생성, 캡슐화 및 역캡슐화 |
+| [ML-DSA-44/65/87](PQHybrid/docs/MLDSA_MIGRATION.md) | 키 생성, 전자서명 및 검증 |
 
 ## Linux 빌드 및 실행
 
